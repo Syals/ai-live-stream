@@ -1,0 +1,15 @@
+/.pi
+/.pi-lens.json
+/.pytest_cache
+/.ruff_cache
+/.vscode
+/AGENTS.md
+/build
+/cpp-playback-smoke
+/docs
+/NUL
+/pyrightconfig.json
+/release-next
+/SELFHEAL.md
+/shots
+/tests

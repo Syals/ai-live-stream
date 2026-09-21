@@ -1,0 +1,1220 @@
+"""流媒体播放自动化 Worker 的本机 JSON Lines 接口。
+
+C++ 宿主通过 stdin 发送一行一条 JSON 命令，Worker 只通过 stdout 输出 JSON
+结果或事件。浏览器与 Playwright 只能由这个进程的主线程访问；stdin 读取线程
+只负责把命令放入队列，避免 Windows pipe 无法 select 时阻塞播放监控。
+
+站点差异（入口 URL、详情页判据、登录标记、播放入口、是否自动点播放）集中在
+``providers.py``；本文件只处理会话、监控与协议。``provider`` 支持 ``aws``
+（Prime Video）、``hbo``（HBO Max）与 ``netflix``（Netflix），默认 ``aws``
+以保持既有调用方兼容。
+
+第一版不调用 LLM。播放器异常会持久化事实并发出 ``playback_interrupted``；C++ 通过
+``monitor/stop`` / 下一次 ``monitor/start`` 明确管理监控生命周期与同剧集恢复。
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import queue
+import sys
+import threading
+import time
+import traceback
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, TextIO
+from uuid import uuid4
+
+from playwright.sync_api import BrowserContext, Error as PlaywrightError, Page, Playwright, sync_playwright
+from playback_recovery import (
+    MAX_NETWORK_FAILURES,
+    RecoveryStore,
+    default_debug_log_path,
+    safe_url,
+    utc_now as recovery_utc_now,
+)
+from providers import (
+    DEFAULT_PROVIDER,
+    PROVIDER_CHOICES,
+    Provider,
+    get_provider,
+    host_belongs_to,
+    provider_public_fields,
+)
+from pv_browser import BROWSER_CHOICES, launch, viewing_profile, widevine_report
+from pv_page import click_trigger, find_play_trigger
+from pv_seek import AT_START_SECONDS
+from win_fullscreen import (
+    DISPLAY_TARGETS,
+    chrome_windows,
+    focus_unique_chrome_window,
+    position_unique_chrome_window,
+    send_f11,
+    snapshot as window_snapshot,
+)
+
+PROTOCOL_VERSION = "prime-video-worker/v1"
+LAUNCH_MODES = ("app", "web")
+DEFAULT_SAMPLE_INTERVAL_SECONDS = 5.0
+MIN_SAMPLE_INTERVAL_SECONDS = 2.0
+MAX_SAMPLE_INTERVAL_SECONDS = 60.0
+STALL_SAMPLE_LIMIT = 3
+RECOVERY_RETRY_DELAYS_SECONDS = (5, 10, 20)
+WINDOW_METRICS_JS = """() => ({innerHeight: window.innerHeight, documentFullscreen: Boolean(document.fullscreenElement)})"""
+
+
+def enter_browser_fullscreen(page: Page) -> dict[str, Any]:
+    expected_title = page.title()
+    page.bring_to_front()
+    before = page.evaluate(WINDOW_METRICS_JS)
+    candidates = chrome_windows(expected_title)
+    target = focus_unique_chrome_window(expected_title)
+    if target is None:
+        return {"entered": False, "reason": "window_identity", "candidates": [item.to_dict() for item in candidates]}
+    try:
+        send_f11(target.hwnd)
+        page.wait_for_timeout(1_500)
+        after = page.evaluate(WINDOW_METRICS_JS)
+        window = window_snapshot(target.hwnd)
+    except (OSError, PlaywrightError, RuntimeError) as exc:
+        return {"entered": False, "reason": exc.__class__.__name__}
+    return {"entered": window.foreground and after["innerHeight"] - before["innerHeight"] >= 60 and not after["documentFullscreen"], "before": before, "after": after, "window": window.to_dict()}
+MessageListener = Callable[[dict[str, Any]], None]
+
+
+@dataclass
+class CommandEnvelope:
+    command: dict[str, Any]
+    reply: queue.Queue[dict[str, Any]]
+
+
+class WorkerState(str, Enum):
+    IDLE = "idle"
+    BROWSER_OPEN = "browser_open"
+    STARTING = "starting"
+    MONITORING = "monitoring"
+    INTERRUPTED_WAITING = "interrupted_waiting"
+
+
+class CommandError(Exception):
+    """可预期的协议或播放状态错误。"""
+
+    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.details = details or {}
+
+
+class OperationCancelled(Exception):
+    """C++ 在播放启动或监控期间请求了 stop_monitor。"""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class PlaybackWorker:
+    """拥有唯一 Playwright context 的常驻浏览器自动化 Worker。"""
+
+    def __init__(
+        self,
+        stdout: TextIO | None,
+        stderr: TextIO,
+        on_event: MessageListener | None = None,
+    ) -> None:
+        self.stdout = stdout
+        self.stderr = stderr
+        self.on_event = on_event
+        self.commands: queue.Queue[CommandEnvelope | dict[str, Any] | None] = queue.Queue()
+        self.runtime_ready = threading.Event()
+        self.startup_error: str | None = None
+        self.cancel_requested = threading.Event()
+        self.running = True
+        self.playwright: Playwright | None = None
+        self.context: BrowserContext | None = None
+        self.page: Page | None = None
+        self.browser: str | None = None
+        self.launch_mode: str | None = None
+        self.display_target: str | None = None
+        self.window_placement: dict[str, Any] | None = None
+        self.provider: Provider = get_provider(DEFAULT_PROVIDER)
+        self.session_id: str | None = None
+        self.state = WorkerState.IDLE
+        self.monitoring = False
+        self.sample_interval_seconds = DEFAULT_SAMPLE_INTERVAL_SECONDS
+        self.next_sample_at: float | None = None
+        self.target_url: str | None = None
+        self.last_position: float | None = None
+        self.stall_samples = 0
+        self.last_observed_status: str | None = None
+        self.recovery_history: list[dict[str, Any]] = []
+        self.detail_url: str | None = None
+        self.network_failures: list[dict[str, Any]] = []
+        self._network_observer_page: Page | None = None
+        self.recovery_store = RecoveryStore()
+        self.debug_enabled = False
+        self.debug_log_path = default_debug_log_path()
+
+    def emit(self, payload: dict[str, Any]) -> None:
+        """stdout 是机器协议通道，任何日志都必须走 stderr。"""
+        message = {
+            "protocol": PROTOCOL_VERSION,
+            "at": utc_now(),
+            **payload,
+        }
+        if self.stdout is not None:
+            self.stdout.write(json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n")
+            self.stdout.flush()
+        if payload.get("type") == "event" and self.on_event is not None:
+            try:
+                self.on_event(message)
+            except Exception as exc:  # noqa: BLE001 - observer failure must not stop browser control.
+                self.log(f"event observer failed: {exc.__class__.__name__}")
+
+    def log(self, message: str) -> None:
+        self.stderr.write(f"[playback_worker] {message}\n")
+        self.stderr.flush()
+
+    @staticmethod
+    def _debug_value(value: Any, key: str = "") -> Any:
+        if isinstance(value, dict):
+            return {str(item_key): PlaybackWorker._debug_value(item_value, str(item_key))
+                    for item_key, item_value in value.items()}
+        if isinstance(value, list):
+            return [PlaybackWorker._debug_value(item, key) for item in value]
+        if isinstance(value, str) and (key == "src" or key.endswith("url")):
+            return safe_url(value)
+        return value
+
+    def debug(self, event: str, **data: Any) -> None:
+        if not getattr(self, "debug_enabled", False):
+            return
+        try:
+            path = self.debug_log_path
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"at": utc_now(), "event": event, "data": self._debug_value(data)}
+            with path.open("a", encoding="utf-8") as output:
+                output.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+        except OSError as exc:
+            self.log(f"debug log write failed: {exc.__class__.__name__}")
+
+    def get_debug_settings(self) -> dict[str, Any]:
+        return {"enabled": self.debug_enabled, "log_path": str(self.debug_log_path)}
+
+    def set_debug(self, params: dict[str, Any]) -> dict[str, Any]:
+        enabled = params.get("enabled")
+        if not isinstance(enabled, bool):
+            raise CommandError("invalid_debug_enabled", "enabled must be a boolean.")
+        self.debug_enabled = enabled
+        self.debug("debug_mode_changed", enabled=enabled)
+        return self.get_debug_settings()
+
+    @contextlib.contextmanager
+    def automation_log_to_stderr(self) -> Any:
+        """现有 CLI 辅助函数会 print；Worker 不能污染 stdout 协议。"""
+        with contextlib.redirect_stdout(self.stderr):
+            yield
+
+    def _result_payload(
+        self,
+        request_id: Any,
+        *,
+        ok: bool,
+        data: dict[str, Any] | None = None,
+        error: CommandError | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"type": "result", "request_id": request_id, "ok": ok}
+        if ok:
+            payload["data"] = data or {}
+        else:
+            if error is None:
+                raise RuntimeError("error result requires CommandError")
+            payload["error"] = {
+                "code": error.code,
+                "message": str(error),
+                "details": error.details,
+            }
+        return payload
+
+    def result(
+        self,
+        request_id: Any,
+        *,
+        ok: bool,
+        data: dict[str, Any] | None = None,
+        error: CommandError | None = None,
+    ) -> None:
+        self.emit(self._result_payload(request_id, ok=ok, data=data, error=error))
+
+    def event(self, event: str, **data: Any) -> None:
+        self.emit({"type": "event", "event": event, "session_id": self.session_id, **data})
+
+    def start_runtime(self) -> None:
+        self.playwright = sync_playwright().start()
+        self.log("Playwright runtime started")
+
+    def _pages(self) -> list[Page]:
+        if self.context is None:
+            return []
+        return [page for page in self.context.pages if not page.is_closed()]
+
+    def _page_list(self) -> list[dict[str, str]]:
+        pages: list[dict[str, str]] = []
+        for page in self._pages():
+            try:
+                pages.append({"url": page.url, "title": page.title()})
+            except PlaywrightError:
+                pages.append({"url": page.url, "title": "<navigating>"})
+        return pages
+
+    def _browser_data(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "state": self.state.value,
+            "provider": self.provider.id,
+            "browser": self.browser,
+            "launch_mode": self.launch_mode,
+            "display_target": self.display_target,
+            "browser_open": self.context is not None,
+            "monitoring": self.monitoring,
+            "pages": self._page_list(),
+            "window_placement": self.window_placement,
+            "viewing_profile": viewing_profile(self.context) if self.context else None,
+        }
+
+    def _selected_detail_page(self) -> Page:
+        provider = self.provider
+        candidates = [page for page in self._pages() if provider.is_target_url(page.url)]
+        if len(candidates) == 1:
+            return candidates[0]
+        if not candidates:
+            raise CommandError(
+                provider.selection_error,
+                f"No {provider.label} page is open. Select one episode before starting monitoring.",
+                {"pages": self._page_list(), "provider": provider.id,
+                 "home_url": provider.home_url},
+            )
+        raise CommandError(
+            "ambiguous_selection",
+            "More than one target page is open. Keep exactly one selected episode tab.",
+            {"pages": [{"url": page.url} for page in candidates]},
+        )
+
+    def _require_context(self) -> BrowserContext:
+        if self.context is None:
+            raise CommandError("browser_not_open", "Open the browser before sending this command.")
+        return self.context
+
+    def _close_browser(self, *, reason: str, emit_event: bool) -> None:
+        self.monitoring = False
+        self.next_sample_at = None
+        self.cancel_requested.set()
+        context = self.context
+        session_id = self.session_id
+        had_browser = context is not None
+        self.context = None
+        self.page = None
+        self.browser = None
+        self.launch_mode = None
+        self.display_target = None
+        self.window_placement = None
+        self.provider = get_provider(DEFAULT_PROVIDER)
+        self.target_url = None
+        self.detail_url = None
+        self.network_failures = []
+        self._network_observer_page = None
+        self.last_position = None
+        self.stall_samples = 0
+        self.last_observed_status = None
+        self.recovery_history = []
+        self.state = WorkerState.IDLE
+        if context is not None:
+            try:
+                context.close()
+            except PlaywrightError as exc:
+                self.log(f"context.close failed: {exc.__class__.__name__}")
+        if emit_event and had_browser:
+            self.emit(
+                {
+                    "type": "event",
+                    "event": "browser_closed",
+                    "session_id": session_id,
+                    "reason": reason,
+                }
+            )
+
+    def open_browser(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self.context is not None:
+            raise CommandError(
+                "session_already_open",
+                "A browser session is already open. Close it before opening another one.",
+                self._browser_data(),
+            )
+        try:
+            provider = get_provider(params.get("provider"))
+        except KeyError:
+            raise CommandError(
+                "invalid_provider",
+                "provider must be one of the configured playback sites.",
+                {"choices": list(PROVIDER_CHOICES)},
+            ) from None
+        display_target = params.get("display_target", "primary")
+        if display_target not in DISPLAY_TARGETS:
+            raise CommandError(
+                "invalid_display_target",
+                "display_target must select either the primary or secondary display.",
+                {"choices": list(DISPLAY_TARGETS)},
+            )
+        # 默认窗口模式按 provider 取：aws 保持历史的 app，hbo 只有 web。
+        # 否则 hbo 调用方不传 launch_mode 会拿到一个「app 不被支持」的误导性错误。
+        requested_mode = params.get("launch_mode")
+        launch_mode = provider.launch_modes[0] if requested_mode is None else requested_mode
+        if launch_mode not in LAUNCH_MODES:
+            raise CommandError(
+                "invalid_launch_mode",
+                "launch_mode must select either the app or web window mode.",
+                {"choices": list(LAUNCH_MODES)},
+            )
+        if launch_mode not in provider.launch_modes:
+            raise CommandError(
+                "invalid_launch_mode_for_provider",
+                f"{provider.id} does not support the {launch_mode} window mode.",
+                {"provider": provider.id, "launch_modes": list(provider.launch_modes)},
+            )
+        requested_browser = params.get("browser")
+        if launch_mode == "app":
+            if requested_browser not in (None, "edge"):
+                raise CommandError(
+                    "invalid_browser_for_launch_mode",
+                    "app launch_mode always uses Edge and does not accept another browser.",
+                    {"launch_mode": launch_mode, "browser": "edge"},
+                )
+            browser = "edge"
+        else:
+            browser = requested_browser or "edge"
+            if browser not in BROWSER_CHOICES:
+                raise CommandError(
+                    "invalid_browser",
+                    "browser must be one of the configured browser choices",
+                    {"choices": list(BROWSER_CHOICES)},
+                )
+            if browser not in provider.browsers:
+                raise CommandError(
+                    "invalid_browser_for_provider",
+                    f"{provider.id} does not support the {browser} browser profile.",
+                    {"provider": provider.id, "browsers": list(provider.browsers)},
+                )
+        entry_url = self._entry_url(provider, params.get("url"))
+        if self.playwright is None:
+            raise CommandError("worker_not_ready", "Playwright runtime has not started.")
+        context = launch(
+            self.playwright,
+            browser=browser,
+            # F11 是浏览器 UI；web 与 app 都必须使用真实 client-area，
+            # 否则固定 Playwright viewport 会让 HBO 的全屏高度验收失真。
+            native_window=True,
+            app_url=entry_url if launch_mode == "app" else None,
+        )
+        try:
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto(entry_url, wait_until="domcontentloaded", timeout=60_000)
+            placement = position_unique_chrome_window(page.title(), display_target)
+            if not placement.get("ok"):
+                raise CommandError(
+                    "display_target_failed",
+                    f"Could not verify the browser window on the {display_target} display.",
+                    placement,
+                )
+            self._wait_page_ready(page, provider)
+        except Exception:
+            context.close()
+            raise
+
+        self.context = context
+        self.page = page
+        self.browser = browser
+        self.launch_mode = launch_mode
+        self.display_target = display_target
+        self.window_placement = placement
+        self.provider = provider
+        self.session_id = f"{provider.id}-{uuid4()}"
+        self.state = WorkerState.BROWSER_OPEN
+        self.cancel_requested.clear()
+        data = self._browser_data()
+        self.event("browser_opened", **data)
+        return data
+
+    def _wait_page_ready(self, page: Page, provider: Provider) -> None:
+        """入口是详情页时，轮询 provider 的 ready 判据，直到满足或超预算。
+
+        不能只靠 ``domcontentloaded``：HBO 是纯 SPA，实测 dcl 仅 0.07-2.15s，
+        而可操作的控件要到 14.14-17.6s 才出现（两次相差 3.5s）。按 dcl 判断会让
+        后续步骤对着空白壳读播放器，把「页还没加载完」误报成「没有播放入口」。
+        轮询而非固定 sleep：14-17.6s 的抖动使任何定值都会偶发失败。
+
+        **入口是首页时不等待**：ready 判据（正片播放器 / ``play_button``）按定义
+        只存在于详情页，对 ``primevideo.com`` 或 ``play.hbomax.com/home`` 永远不成立。
+        在那里轮询只会白等满超时（实测：旧调用方开窗从十几秒退到 55.8s 并打出
+        ``page not ready`` —— 这是真的回归）。首页后的人工导航/选剧由后续步骤处理。
+        """
+        if not provider.is_target_url(page.url):
+            return
+        deadline = time.monotonic() + provider.page_ready_timeout
+        while True:
+            if provider.page_ready(page):
+                return
+            if time.monotonic() >= deadline:
+                # 不算失败：页面可能本来就慢。后续步骤各自有明确错误码
+                # （play_trigger_not_found / manual_selection_required）。
+                print(f"[WARN] page not ready within {provider.page_ready_timeout}s; "
+                      f"continuing so later steps can report the real reason")
+                return
+            page.wait_for_timeout(500)
+
+    def _entry_url(self, provider: Provider, requested: Any) -> str:
+        """校验调用方传入的 URL 属于该 provider，否则退回 provider 入口页。
+
+        跨站点传参（如给 hbo 传亚马逊详情页）不报错而是退回入口页：调用方拿到真实
+        URL 后可自行判断，比直接失败更利于自愈。非法字符串才拒绝。
+        """
+        if requested is None:
+            return provider.home_url
+        if not isinstance(requested, str) or not requested.startswith(("http://", "https://")):
+            raise CommandError(
+                "invalid_url",
+                "url must be an absolute http(s) URL.",
+                {"provider": provider.id, "home_url": provider.home_url},
+            )
+        if not host_belongs_to(provider, requested):
+            raise CommandError(
+                "url_not_for_provider",
+                f"url host does not belong to provider {provider.id}.",
+                {"provider": provider.id, "url": requested, "home_url": provider.home_url},
+            )
+        return requested
+
+    def _wait_for_advance(self, page: Page, attempts: int = 20,
+                          minimum_duration: float | None = None) -> dict[str, Any]:
+        """等待正片推进，并把 Prime 播放器切换期的空探针视为暂态。"""
+        provider = self.provider
+        previous: float | None = None
+        latest: dict[str, Any] | None = None
+        unreadable_samples = 0
+        observed_pages: list[str] = []
+        for attempt in range(attempts):
+            if self.cancel_requested.is_set():
+                raise OperationCancelled()
+            context_pages = self.context.pages if self.context is not None else []
+            candidates = [page, *[candidate for candidate in context_pages if candidate is not page]]
+            for candidate in candidates:
+                if candidate.is_closed():
+                    continue
+                state = provider.read_state(candidate)
+                if state is None:
+                    unreadable_samples += 1
+                    observed_url = safe_url(candidate.url)
+                    if observed_url is not None:
+                        observed_pages.append(observed_url)
+                    self.debug("startup_probe_unreadable", attempt=attempt + 1,
+                               url=candidate.url, page_count=len(candidates))
+                    continue
+                self.page = candidate
+                page = candidate
+                feature = provider.feature_state(state)
+                # Provider.time_of 的输入形状在 AWS（完整 snapshot）与 HBO（feature）间不同；
+                # 启动确认已取得统一的 feature，直接读它避免把正在推进的正片误判为 None。
+                position = feature.get("t") if feature is not None else None
+                self.debug("startup_probe", attempt=attempt + 1, url=candidate.url,
+                           feature=feature, videos=state.get("videos", []))
+                duration = provider.duration_of(feature) if feature is not None else None
+                matches_duration = minimum_duration is None or (
+                    duration is not None and duration >= minimum_duration
+                )
+                if feature and matches_duration and feature.get("ready", 0) >= 2 and position is not None and position > 0:
+                    if previous is not None and position > previous:
+                        return state
+                    previous = position
+                    latest = state
+                break
+            page.wait_for_timeout(3_000)
+        raise CommandError(
+            "playback_did_not_advance",
+            "The selected feature player did not advance after the play action.",
+            {"last_snapshot": latest, "unreadable_samples": unreadable_samples,
+             "observed_pages": list(dict.fromkeys(observed_pages))},
+        )
+
+    def start_playback_monitor(self, params: dict[str, Any]) -> dict[str, Any]:
+        context = self._require_context()
+        if self.monitoring:
+            raise CommandError("monitor_already_running", "Playback monitoring is already running.")
+        if self.state is WorkerState.INTERRUPTED_WAITING:
+            raise CommandError(
+                "monitor_stop_required",
+                "Call stop_monitor after playback_interrupted before starting the next monitoring lifecycle.",
+            )
+        requested_session = params.get("session_id")
+        if requested_session and requested_session != self.session_id:
+            raise CommandError("unknown_session", "session_id does not match the active browser session.")
+        start_mode = params.get("start_mode", "from_start")
+        if start_mode not in ("resume", "from_start"):
+            raise CommandError(
+                "invalid_start_mode", "start_mode must be resume or from_start."
+            )
+        fullscreen = params.get("fullscreen", False)
+        if not isinstance(fullscreen, bool):
+            raise CommandError("invalid_fullscreen", "fullscreen must be a boolean.")
+        interval = params.get("sample_interval_seconds", DEFAULT_SAMPLE_INTERVAL_SECONDS)
+        if isinstance(interval, bool) or not isinstance(interval, (int, float)):
+            raise CommandError("invalid_interval", "sample_interval_seconds must be a number.")
+        try:
+            interval = float(interval)
+        except (TypeError, ValueError) as exc:
+            raise CommandError("invalid_interval", "sample_interval_seconds must be a number.") from exc
+        if not MIN_SAMPLE_INTERVAL_SECONDS <= interval <= MAX_SAMPLE_INTERVAL_SECONDS:
+            raise CommandError(
+                "invalid_interval",
+                f"sample_interval_seconds must be within {MIN_SAMPLE_INTERVAL_SECONDS}-{MAX_SAMPLE_INTERVAL_SECONDS}.",
+            )
+
+        saved_target = self.recovery_store.recovery_target(
+            provider=self.provider.id,
+            viewing_profile=viewing_profile(context),
+        )
+        self.debug("monitor_start_requested", state=self.state.value, start_mode=start_mode,
+                   saved_target=saved_target)
+        if saved_target is not None:
+            page = self.page if self.page is not None and not self.page.is_closed() \
+                else (context.pages[0] if context.pages else context.new_page())
+            page.goto(saved_target["detail_url"], wait_until="domcontentloaded", timeout=60_000)
+            self._wait_page_ready(page, self.provider)
+            self.recovery_store.mark_recovery_started(
+                provider=self.provider.id, viewing_profile=viewing_profile(context)
+            )
+        else:
+            page = self._selected_detail_page()
+        placement = position_unique_chrome_window(page.title(), self.display_target or "primary")
+        if not placement.get("ok"):
+            raise CommandError(
+                "display_target_failed",
+                f"Could not verify the browser window on the {self.display_target} display.",
+                placement,
+            )
+        self.window_placement = placement
+        self.page = page
+        self._attach_network_observers(page)
+        selected_detail_url = safe_url(page.url)
+        self.state = WorkerState.STARTING
+        self.cancel_requested.clear()
+        provider = self.provider
+        initial = provider.read_state(page)
+        if initial is None:
+            self.state = WorkerState.BROWSER_OPEN
+            raise CommandError("page_navigating", "The selected page is still navigating. Try again shortly.")
+        if provider.is_signed_out(initial):
+            self.state = WorkerState.BROWSER_OPEN
+            raise CommandError(
+                "signed_out",
+                f"The browser profile is not signed in to {provider.label}.",
+                {"provider": provider.id},
+            )
+
+        action: dict[str, Any]
+        feature = provider.feature_state(initial)
+        if not provider.auto_play:
+            # 该站点当前走人工点播放（HBO）：不碰页面，只确认正片真在推进。
+            # 注意不能说「没有播放入口」——HBO 详情页有稳定的 [data-testid=play_button]，
+            # 实测点击可启动正片；这里只是因为 auto_play 未启用而交给人工。
+            if feature and not feature.get("paused") and (feature.get("t") or 0) > 0:
+                action = {"action": "confirm_human_playback"}
+            else:
+                self.state = WorkerState.BROWSER_OPEN
+                raise CommandError(
+                    provider.no_trigger_error,
+                    f"{provider.label} is waiting for a human to start playback: "
+                    f"press play in the browser, then start the monitor again.",
+                    {"provider": provider.id, "status": initial.get("status"),
+                     "feature_player": feature},
+                )
+        else:
+            if feature and not feature.get("paused") and (feature.get("t") or 0) > 0:
+                # 正片已经在推进时不能再次点详情页的 Reanudar：该点击会触发一次新导航，
+                # 使本轮的推进确认读到短暂的空探针。
+                action = {"action": "already_playing"}
+            else:
+                with self.automation_log_to_stderr():
+                    provider.dismiss_consent(page)
+                    trigger, label = find_play_trigger(page)
+                if trigger is None:
+                    self.state = WorkerState.BROWSER_OPEN
+                    raise CommandError(
+                        provider.no_trigger_error,
+                        "No playable top-level entry was found on the selected detail page.",
+                        {"visible_labels": initial.get("buttons", [])},
+                    )
+                with self.automation_log_to_stderr():
+                    action = {"action": "click_play_trigger", "label": label,
+                              "input": click_trigger(page, trigger)}
+
+        try:
+            started = self._wait_for_advance(page)
+            if start_mode == "from_start":
+                with self.automation_log_to_stderr():
+                    seek_result = provider.seek_to_start(page, started)
+                page.wait_for_timeout(5_000)
+                after_seek = provider.read_state(page)
+                after_seek_position = provider.time_of(after_seek)
+                landed_at_start = not provider.snapshot_unreadable(after_seek) \
+                    and after_seek_position is not None and after_seek_position <= AT_START_SECONDS
+                if not seek_result.get("ok") or not landed_at_start:
+                    raise CommandError(
+                        "start_from_beginning_failed",
+                        "The feature player did not reach the beginning after starting playback.",
+                        {"seek_result": seek_result, "after_seek": after_seek,
+                         "after_seek_position": after_seek_position,
+                         "landed_at_start": landed_at_start},
+                    )
+                self.last_position = after_seek_position
+                self.stall_samples = 0
+                expected_duration = provider.duration_of(provider.feature_state(started) or {})
+                minimum_duration = expected_duration * 0.5 if expected_duration is not None else None
+                started = self._wait_for_advance(page, minimum_duration=minimum_duration)
+                action = {**action, "start_mode": start_mode,
+                          "seek_to_start": {"mechanism": seek_result.get("mechanism")}}
+            else:
+                action = {**action, "start_mode": start_mode}
+            if fullscreen:
+                fullscreen_result = enter_browser_fullscreen(page)
+                if not fullscreen_result["entered"]:
+                    raise CommandError("fullscreen_failed", "Could not enter browser F11 fullscreen.", fullscreen_result)
+                started = self._wait_for_advance(page, attempts=3)
+                action = {**action, "fullscreen": fullscreen_result}
+        except OperationCancelled:
+            self.state = WorkerState.BROWSER_OPEN
+            raise CommandError("start_cancelled", "Playback start was cancelled by stop_monitor.") from None
+        except CommandError:
+            self.state = WorkerState.BROWSER_OPEN
+            raise
+
+        feature = provider.feature_state(started)
+        if feature is None:
+            self.state = WorkerState.BROWSER_OPEN
+            raise CommandError("feature_player_missing", "Feature player disappeared after playback started.")
+        self.sample_interval_seconds = interval
+        self.detail_url = selected_detail_url
+        self.target_url = started.get("url")
+        self.last_position = provider.time_of(started)
+        self.stall_samples = 0
+        self.last_observed_status = "playing"
+        self.recovery_history = [{"at": utc_now(), "result": "started", **action}]
+        self.network_failures = []
+        self.monitoring = True
+        if saved_target is not None:
+            self.recovery_store.mark_recovery_succeeded(
+                provider=provider.id, viewing_profile=viewing_profile(context)
+            )
+        self.state = WorkerState.MONITORING
+        self.next_sample_at = time.monotonic() + interval
+        self.debug("monitor_started", detail_url=self.detail_url, target_url=self.target_url,
+                   start_mode=start_mode, sample_interval_seconds=interval, snapshot=started)
+        metadata = {
+            "provider": provider.id,
+            "detail_url": self.target_url,
+            "title": started.get("title"),
+            "feature_player": feature,
+            "viewing_profile": viewing_profile(context),
+            "widevine": widevine_report(page),
+            "play_action": action,
+            "start_mode": start_mode,
+        }
+        self.event("monitor_started", metadata=metadata)
+        return {**self._browser_data(), "metadata": metadata}
+
+    def _attach_network_observers(self, page: Page) -> None:
+        """记录真实 HTTP 失败；仅媒体相关失败可直接判为播放网络中断。"""
+        if self._network_observer_page is page:
+            return
+        self._network_observer_page = page
+        page.on("response", self._observe_response)
+        page.on("requestfailed", self._observe_request_failed)
+
+    def _append_network_failure(self, *, source: str, url: str, resource_type: str,
+                                status: int | None = None, failure: str | None = None) -> None:
+        media_like = resource_type == "media" or url.lower().split("?", 1)[0].endswith(
+            (".m3u8", ".mpd", ".m4s", ".ts", ".ism")
+        )
+        item = {
+            "at": recovery_utc_now(), "source": source, "url": safe_url(url),
+            "resource_type": resource_type, "status": status, "failure": failure,
+            "media_related": media_like,
+        }
+        self.network_failures = [*self.network_failures, item][-MAX_NETWORK_FAILURES:]
+        self.debug("network_failure", failure=item)
+
+    def _observe_response(self, response: Any) -> None:
+        if not self.monitoring or response.status < 400:
+            return
+        request = response.request
+        self._append_network_failure(
+            source="http_response", url=response.url, resource_type=request.resource_type,
+            status=response.status,
+        )
+
+    def _observe_request_failed(self, request: Any) -> None:
+        if not self.monitoring:
+            return
+        self._append_network_failure(
+            source="request_failed", url=request.url, resource_type=request.resource_type,
+            failure=str(request.failure or "unknown"),
+        )
+
+    def _monitor_record(self, snapshot: dict[str, Any] | None, status: str) -> None:
+        feature = self.provider.feature_state(snapshot)
+        self.recovery_store.record_monitor({
+            "session_id": self.session_id, "provider": self.provider.id,
+            "viewing_profile": viewing_profile(self.context) if self.context else None,
+            "detail_url": self.detail_url, "playback_url": safe_url(self.page.url) if self.page else None,
+            "started_at": self.recovery_history[0]["at"] if self.recovery_history else None,
+            "last_observation": {
+                "at": recovery_utc_now(), "status": status,
+                "current_time": self.provider.time_of(snapshot),
+                "paused": feature.get("paused") if feature else None,
+                "ready_state": feature.get("ready") if feature else None,
+                "network_state": feature.get("network") if feature else None,
+                "media_error": self.provider.player_error(snapshot),
+                "player_message": self.provider.content_error(snapshot),
+                "stall_samples": self.stall_samples,
+                "network_failures": self.network_failures,
+            },
+        })
+
+    def _has_media_network_failure(self) -> bool:
+        return any(item.get("media_related") for item in self.network_failures)
+
+    @staticmethod
+    def recovery_retry_policy() -> dict[str, Any]:
+        return {
+            "owner": "host",
+            "mode": "infinite",
+            "initial_delays_seconds": list(RECOVERY_RETRY_DELAYS_SECONDS),
+            "max_delay_seconds": RECOVERY_RETRY_DELAYS_SECONDS[-1],
+        }
+
+    def _escalate(self, classification: str, snapshot: dict[str, Any] | None) -> None:
+        self.monitoring = False
+        self.next_sample_at = None
+        self.state = WorkerState.INTERRUPTED_WAITING
+        feature = self.provider.feature_state(snapshot)
+        interruption = {
+            "at": recovery_utc_now(), "provider": self.provider.id,
+            "viewing_profile": viewing_profile(self.context) if self.context else None,
+            "detail_url": self.detail_url, "playback_url": safe_url(self.page.url) if self.page else None,
+            "position_seconds": self.provider.time_of(snapshot), "classification": classification,
+            "recovery_status": "pending", "retry_policy": self.recovery_retry_policy(),
+            "evidence": {
+                "paused": feature.get("paused") if feature else None,
+                "ready_state": feature.get("ready") if feature else None,
+                "network_state": feature.get("network") if feature else None,
+                "media_error": self.provider.player_error(snapshot),
+                "player_message": self.provider.content_error(snapshot),
+                "stall_samples": self.stall_samples,
+                "network_failures": self.network_failures,
+            },
+        }
+        self.recovery_store.record_interruption(interruption)
+        self.debug("playback_interrupted", classification=classification, interruption=interruption)
+        self.event(
+            "playback_interrupted", classification=classification,
+            resume_target={key: interruption[key] for key in ("detail_url", "playback_url", "position_seconds")},
+            evidence=interruption["evidence"], attempt_history=self.recovery_history,
+            retry_policy=interruption["retry_policy"],
+            required_lifecycle="call monitor/stop, wait using retry_policy, then call monitor/start to resume this target",
+        )
+
+    def _emit_observation(self, event_name: str, snapshot: dict[str, Any] | None,
+                          status: str) -> None:
+        self.debug("monitor_observation", event_name=event_name, status=status,
+                   state=self.state.value, snapshot=snapshot, stall_samples=self.stall_samples,
+                   network_failures=self.network_failures)
+        self._monitor_record(snapshot, status)
+        self.event(
+            event_name,
+            status=status,
+            snapshot=snapshot,
+            target_url=self.target_url,
+            stall_samples=self.stall_samples,
+        )
+
+    def monitor_tick(self) -> None:
+        if not self.monitoring:
+            return
+        page = self.page
+        provider = self.provider
+        if page is None or page.is_closed() or self.context is None:
+            self._close_browser(reason="browser_window_closed", emit_event=True)
+            return
+        if not provider.is_target_url(page.url):
+            self._escalate("page_navigated", {"url": page.url, "target_url": self.target_url})
+            return
+
+        snapshot = provider.read_state(page)
+        if self._has_media_network_failure():
+            self._emit_observation("playback_heartbeat", snapshot, "network_http_error")
+            self._escalate("network_http_error", snapshot)
+            return
+        if provider.snapshot_unreadable(snapshot):
+            self.stall_samples += 1
+            self._emit_observation("playback_heartbeat", None, "page_navigating")
+        else:
+            feature = provider.feature_state(snapshot)
+            if provider.content_error(snapshot):
+                self._emit_observation("playback_heartbeat", snapshot, "player_message")
+                self._escalate("content_or_player_error", snapshot)
+                return
+            if provider.player_error(snapshot):
+                self._emit_observation("playback_heartbeat", snapshot, "media_error")
+                self._escalate("media_error", snapshot)
+                return
+            if feature is None:
+                self.stall_samples += 1
+                self._emit_observation("playback_heartbeat", snapshot, "feature_player_missing")
+            elif feature.get("size") == "0x0":
+                # 用户主动暂停时正片仍是可见的；0x0 表示正片 DOM 已被 Prime 收起，
+                # 页面只剩 hero 预告，不能将这种播放器消失伪装成正常暂停。
+                self.stall_samples += 1
+                self._emit_observation("playback_heartbeat", snapshot, "feature_player_missing")
+            elif feature.get("paused"):
+                self.stall_samples = 0
+                self._emit_observation("playback_heartbeat", snapshot, "paused")
+                if self.last_observed_status != "paused":
+                    self.event("playback_paused", snapshot=snapshot)
+                self.last_observed_status = "paused"
+            else:
+                position = provider.time_of(snapshot)
+                duration = provider.duration_of(feature)
+                if (
+                    position is not None
+                    and duration is not None
+                    and duration > 0
+                    and position >= duration - 1
+                ):
+                    self.monitoring = False
+                    self.next_sample_at = None
+                    self.state = WorkerState.BROWSER_OPEN
+                    self._emit_observation("playback_ended", snapshot, "ended")
+                    return
+                if position is not None and (
+                    self.last_position is None or position > self.last_position + 0.1
+                ):
+                    self.last_position = position
+                    self.stall_samples = 0
+                    self.last_observed_status = "playing"
+                    self._emit_observation("playback_heartbeat", snapshot, "playing")
+                else:
+                    self.stall_samples += 1
+                    self.last_observed_status = "stalled"
+                    self._emit_observation("playback_heartbeat", snapshot, "not_advancing")
+
+        if self.stall_samples >= STALL_SAMPLE_LIMIT:
+            self._escalate("playback_stalled", snapshot)
+            return
+        self.next_sample_at = time.monotonic() + self.sample_interval_seconds
+
+    def get_browser_state(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._require_context()
+        requested_session = params.get("session_id")
+        if requested_session and requested_session != self.session_id:
+            raise CommandError("unknown_session", "session_id does not match the active browser session.")
+        return self._browser_data()
+
+    def get_playback_state(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._require_context()
+        requested_session = params.get("session_id")
+        if requested_session and requested_session != self.session_id:
+            raise CommandError("unknown_session", "session_id does not match the active browser session.")
+        page = self.page
+        if page is None or page.is_closed():
+            raise CommandError("page_not_available", "No active browser page is available.")
+        snapshot = self.provider.read_state(page)
+        return {
+            **self._browser_data(),
+            "target_url": self.target_url,
+            "snapshot": snapshot,
+            "widevine": widevine_report(page),
+        }
+
+    def seek_to_start(self, params: dict[str, Any]) -> dict[str, Any]:
+        """把正片回到开头。两站机制不同，均封在 provider.seek_to_start。
+
+        **必须重置 ``last_position``/``stall_samples``**：监控判推进靠
+        ``position > last_position + 0.1``，而 seek 后位置从（比如）600 秒跌到 0，
+        若不重置基线会把“成功回到开头”当成停滞，连打 STALL_SAMPLE_LIMIT 次后
+        ``_escalate`` 停掉监控。
+        """
+        self._require_context()
+        requested_session = params.get("session_id")
+        if requested_session and requested_session != self.session_id:
+            raise CommandError("unknown_session", "session_id does not match the active browser session.")
+        page = self.page
+        if page is None or page.is_closed():
+            raise CommandError("page_not_available", "No active browser page is available.")
+        provider = self.provider
+        if not provider.seek:
+            raise CommandError(
+                "seek_not_supported",
+                f"{provider.label} does not support seeking back to the start.",
+                {"provider": provider.id},
+            )
+
+        before = provider.read_state(page)
+        before_t = provider.time_of(before)
+        before_duration = None
+        feature = provider.feature_state(before)
+        if feature is not None:
+            before_duration = provider.duration_of(feature)
+
+        with self.automation_log_to_stderr():
+            result = provider.seek_to_start(page, before)
+
+        # seek 会让播放器短暂重载；等它就绪，否则紧接着的采样会读到
+        # readyState=0 的占位元数据（实测 HBO 会先出现 dur=360000 的占位值）。
+        page.wait_for_timeout(1_500)
+        after = provider.read_state(page)
+        after_t = provider.time_of(after)
+        if provider.snapshot_unreadable(after):
+            # 读不到不代表失败（页面正在重载），但必须显式说明，不能默认成功。
+            landed: bool | None = None
+        else:
+            landed = after_t is not None and after_t <= AT_START_SECONDS
+
+        if landed:
+            self.last_position = after_t
+            self.stall_samples = 0
+        self.event("seek_to_start", before_t=before_t, after_t=after_t,
+                   landed_at_start=landed, mechanism=result.get("mechanism"))
+        action_ok = bool(result.get("ok"))
+        return {
+            **self._browser_data(),
+            "mechanism": result.get("mechanism"),
+            # 只有「确实读到落在开头」才报成功。读不到位置（landed=None）时 ok=False，
+            # 由 landed_at_start=None 与 landed_at_start=False 区分「未知」与「确定没到」。
+            # 详见 failures.md 的 F-probe-silent：空/缺省结果不得直接当事实。
+            "ok": bool(action_ok and landed),
+            "landed_at_start": landed,
+            "before_t": before_t,
+            "after_t": after_t,
+            "duration": before_duration,
+            "detail": result,
+        }
+
+    def stop_monitor(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._require_context()
+        requested_session = params.get("session_id")
+        if requested_session and requested_session != self.session_id:
+            raise CommandError("unknown_session", "session_id does not match the active browser session.")
+        keep_browser_open = params.get("keep_browser_open", True)
+        if not isinstance(keep_browser_open, bool):
+            raise CommandError("invalid_keep_browser_open", "keep_browser_open must be a boolean.")
+        was_monitoring = self.monitoring or self.state in {
+            WorkerState.STARTING,
+            WorkerState.INTERRUPTED_WAITING,
+        }
+        self.cancel_requested.set()
+        self.monitoring = False
+        self.next_sample_at = None
+        self.stall_samples = 0
+        self.state = WorkerState.BROWSER_OPEN
+        self.debug("monitor_stopped", was_monitoring=was_monitoring,
+                   keep_browser_open=keep_browser_open)
+        self.event("monitor_stopped", was_monitoring=was_monitoring, keep_browser_open=keep_browser_open)
+        if not keep_browser_open:
+            self._close_browser(reason="stop_monitor_requested_close", emit_event=True)
+        return {**self._browser_data(), "was_monitoring": was_monitoring,
+                "keep_browser_open": keep_browser_open}
+
+    def close_browser(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._require_context()
+        requested_session = params.get("session_id")
+        if requested_session and requested_session != self.session_id:
+            raise CommandError("unknown_session", "session_id does not match the active browser session.")
+        session_id = self.session_id
+        self._close_browser(reason="close_browser_requested", emit_event=True)
+        return {"session_id": session_id, "state": self.state.value, "browser_open": False}
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "protocol": PROTOCOL_VERSION,
+            "state": self.state.value,
+            "playwright_ready": self.playwright is not None,
+            "provider": self.provider.id,
+            "providers": provider_public_fields(),
+            "browser_choices": list(BROWSER_CHOICES),
+            "launch_modes": list(LAUNCH_MODES),
+        }
+
+    def process_command(self, command: dict[str, Any]) -> dict[str, Any]:
+        """在唯一 Playwright 线程执行一条 transport-neutral 命令。"""
+        request_id = command.get("request_id")
+        try:
+            method = command.get("method")
+            params = command.get("params", {})
+            if not isinstance(method, str):
+                raise CommandError("invalid_command", "method must be a string.")
+            if not isinstance(params, dict):
+                raise CommandError("invalid_command", "params must be an object.")
+            methods = {
+                "health": self.health,
+                "get_debug_settings": self.get_debug_settings,
+                "set_debug": lambda: self.set_debug(params),
+                "open_browser": lambda: self.open_browser(params),
+                "get_browser_state": lambda: self.get_browser_state(params),
+                "start_playback_monitor": lambda: self.start_playback_monitor(params),
+                "get_playback_state": lambda: self.get_playback_state(params),
+                "seek_to_start": lambda: self.seek_to_start(params),
+                "stop_monitor": lambda: self.stop_monitor(params),
+                "close_browser": lambda: self.close_browser(params),
+                "shutdown": self._shutdown_command,
+            }
+            handler = methods.get(method)
+            if handler is None:
+                raise CommandError("unknown_method", f"Unknown method: {method}")
+            return self._result_payload(request_id, ok=True, data=handler())
+        except CommandError as exc:
+            return self._result_payload(request_id, ok=False, error=exc)
+        except PlaywrightError as exc:
+            self.log(traceback.format_exc())
+            return self._result_payload(
+                request_id,
+                ok=False,
+                error=CommandError("playwright_error", exc.__class__.__name__),
+            )
+        except Exception as exc:  # noqa: BLE001 - every transport needs a JSON error at this process boundary.
+            self.log(traceback.format_exc())
+            return self._result_payload(
+                request_id,
+                ok=False,
+                error=CommandError("worker_error", exc.__class__.__name__),
+            )
+
+    def dispatch(self, command: dict[str, Any]) -> None:
+        """JSON Lines adapter: process then publish its response on stdout."""
+        self.emit(self.process_command(command))
+
+    def submit(self, command: dict[str, Any], timeout_seconds: float) -> dict[str, Any]:
+        """HTTP adapter: queue work and wait without touching Playwright from its request thread."""
+        if not self.runtime_ready.is_set():
+            return self._result_payload(
+                command.get("request_id"),
+                ok=False,
+                error=CommandError("worker_not_ready", "Playwright runtime has not started."),
+            )
+        if command.get("method") == "stop_monitor":
+            self.cancel_requested.set()
+        reply: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
+        self.commands.put(CommandEnvelope(command=command, reply=reply))
+        try:
+            return reply.get(timeout=timeout_seconds)
+        except queue.Empty:
+            return self._result_payload(
+                command.get("request_id"),
+                ok=False,
+                error=CommandError("operation_timeout", "The automation command did not finish before its timeout."),
+            )
+
+    def _shutdown_command(self) -> dict[str, Any]:
+        session_id = self.session_id
+        self.running = False
+        self._close_browser(reason="shutdown_requested", emit_event=True)
+        return {"session_id": session_id, "state": self.state.value}
+
+    def _reader(self) -> None:
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                command = json.loads(line)
+            except json.JSONDecodeError:
+                self.commands.put({"_invalid_json": True})
+                continue
+            if isinstance(command, dict) and command.get("method") == "stop_monitor":
+                self.cancel_requested.set()
+            self.commands.put(command if isinstance(command, dict) else {"_invalid_json": True})
+        self.commands.put(None)
+
+    def run(self, *, read_stdin: bool = True) -> int:
+        try:
+            self.start_runtime()
+            self.runtime_ready.set()
+        except Exception as exc:  # noqa: BLE001 - startup failures must be serialized for the C++ host.
+            self.startup_error = exc.__class__.__name__
+            self.runtime_ready.set()
+            self.log(traceback.format_exc())
+            self.emit(
+                {
+                    "type": "event",
+                    "event": "worker_start_failed",
+                    "error": {"code": "startup_error", "message": exc.__class__.__name__},
+                }
+            )
+            return 1
+
+        if read_stdin:
+            reader = threading.Thread(target=self._reader, name="json-lines-reader", daemon=True)
+            reader.start()
+        try:
+            while self.running:
+                timeout: float | None = None
+                if self.monitoring and self.next_sample_at is not None:
+                    timeout = max(0.0, self.next_sample_at - time.monotonic())
+                try:
+                    command = self.commands.get(timeout=timeout)
+                except queue.Empty:
+                    self.monitor_tick()
+                    continue
+                if command is None:
+                    self.log("stdin closed; shutting down")
+                    self.running = False
+                    continue
+                if isinstance(command, CommandEnvelope):
+                    command.reply.put(self.process_command(command.command))
+                    continue
+                if command.get("_invalid_json"):
+                    self.emit(
+                        {
+                            "type": "event",
+                            "event": "protocol_error",
+                            "error": {"code": "invalid_json", "message": "Each command must be one JSON object."},
+                        }
+                    )
+                    continue
+                self.dispatch(command)
+        finally:
+            self._close_browser(reason="worker_exit", emit_event=False)
+            if self.playwright is not None:
+                self.playwright.stop()
+                self.playwright = None
+            self.runtime_ready.clear()
+            self.log("Worker stopped")
+        return 0
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Prime Video JSON Lines automation worker")
+    parser.add_argument("--stdio", action="store_true", required=True,
+                        help="Use stdin/stdout for the JSON Lines protocol.")
+    return parser.parse_args()
+
+
+def main() -> int:
+    parse_args()
+    return PlaybackWorker(sys.stdout, sys.stderr).run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
