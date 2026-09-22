@@ -59,6 +59,16 @@ def call(port: int, method: str, path: str, body: dict | None = None) -> tuple[i
         connection.close()
 
 
+def read_playing(state: dict) -> dict | None:
+    """样本是否显示「真的在播」：未暂停且内容时间可读。"""
+    feature = (state.get("data", {}).get("snapshot") or {}).get("_feature")
+    if not feature or feature.get("paused"):
+        return None
+    if feature.get("contentT") is None and not (feature.get("t") or 0) > 0:
+        return None
+    return feature
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=43180)
@@ -66,6 +76,13 @@ def main() -> int:
     parser.add_argument("--url", default=None)
     parser.add_argument("--monitor-seconds", type=int, default=120)
     parser.add_argument("--wait", type=int, default=600, help="等待人工点播放的秒数")
+    parser.add_argument("--start-mode", choices=("from_start", "resume"), default="from_start",
+                        help="monitor/start 的 start_mode；from_start 会先跑 seek_to_start")
+    parser.add_argument("--browser", default=None,
+                        help="web 窗口的浏览器；省略则跟 provider 的首选（disneyplus=chrome）")
+    parser.add_argument("--fullscreen", action="store_true",
+                        help="monitor/start 带 fullscreen=true（原生 F11）")
+    parser.add_argument("--sample-interval", type=float, default=5.0)
     args = parser.parse_args()
 
     callback = ThreadingHTTPServer(("127.0.0.1", 0), CallbackHandler)
@@ -77,6 +94,8 @@ def main() -> int:
     body = {"provider": args.provider, "callback_url": callback_url}
     if args.url:
         body["url"] = args.url
+    if args.browser:
+        body["browser"] = args.browser
     status, opened = call(args.port, "POST", "/v1/sessions", body)
     print(f"[INFO] POST /v1/sessions -> {status} ok={opened.get('ok')}")
     if not opened.get("ok"):
@@ -89,25 +108,36 @@ def main() -> int:
     print(f"[STEP] press play in the window within {args.wait}s, then monitoring starts")
     started = False
     deadline = time.monotonic() + args.wait
+    # 单个 paused=false 采样不算「在播」：实测 Disney+ 起播阶段会短暂 paused=false 又停回去，
+    # 拿单次采样当依据会让 monitor/start 紧接着报 playback_did_not_advance（422）。
+    streak: list[dict] = []
     while time.monotonic() < deadline:
         status, state = call(args.port, "GET", f"/v1/sessions/{session_id}/playback")
-        snapshot = state.get("data", {}).get("snapshot") or {}
-        feature = snapshot.get("_feature")
-        if feature and not feature.get("paused") and (feature.get("t") or 0) > 0:
-            print(f"[INFO] human playback detected: {json.dumps(feature, ensure_ascii=False)}")
-            started = True
-            break
-        time.sleep(5)
+        feature = read_playing(state)
+        if feature is None:
+            streak = []
+        else:
+            streak.append(feature)
+            print(f"[INFO] playback sample {len(streak)}: {json.dumps(feature, ensure_ascii=False)[:200]}")
+            if len(streak) >= 3:
+                started = True
+                break
+        time.sleep(3)
     if not started:
         print("[FAIL] nothing was playing before the wait expired")
     else:
         status, result = call(args.port, "POST", f"/v1/sessions/{session_id}/monitor/start",
-                             {"sample_interval_seconds": 5})
+                             {"sample_interval_seconds": args.sample_interval,
+                              "start_mode": args.start_mode,
+                              "fullscreen": args.fullscreen})
         print(f"[INFO] monitor/start -> {status} ok={result.get('ok')}")
         if not result.get("ok"):
             print(f"[FAIL] {json.dumps(result.get('error'), ensure_ascii=False)}")
         else:
             print(f"[INFO] metadata={json.dumps(result['data'].get('metadata'), ensure_ascii=False)[:400]}")
+            # 把完整返回打出来：seek 机制与 F11 几何（innerHeight before/after）都在里面，
+            # 不打印就等于「跑了但没取证」。
+            print(f"[INFO] monitor/start data={json.dumps(result['data'], ensure_ascii=False)}")
             time.sleep(args.monitor_seconds)
 
     status, stopped = call(args.port, "POST", f"/v1/sessions/{session_id}/monitor/stop", {})
@@ -115,6 +145,16 @@ def main() -> int:
     status, closed = call(args.port, "DELETE", f"/v1/sessions/{session_id}")
     print(f"[INFO] DELETE session -> {status} ok={closed.get('ok')}")
     print(f"[INFO] events received: {[e.get('event') for e in EVENTS]}")
+    interruptions = [e for e in EVENTS if e.get("event") == "playback_interrupted"]
+    if interruptions:
+        print(f"[INFO] INTERRUPTED: {json.dumps(interruptions[0], ensure_ascii=False)[:400]}")
+    paused_events = [e for e in EVENTS if e.get("event") == "playback_paused"]
+    if paused_events:
+        print(f"[INFO] playback_paused events: {len(paused_events)}")
+    heartbeats = [e for e in EVENTS if e.get("event") == "playback_heartbeat"]
+    if heartbeats:
+        print(f"[INFO] heartbeat statuses: "
+              f"{[(e.get('status'), e.get('stall_samples')) for e in heartbeats]}")
     callback.shutdown()
     return 0 if started else 1
 

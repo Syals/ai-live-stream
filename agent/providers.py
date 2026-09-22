@@ -12,12 +12,21 @@
   仍是当前默认流程，因此 ``auto_play`` 暂为 False（见 AGENTS.md）。
 - ``netflix`` = Netflix（Edge，web 窗口）。打开 browse 后等待人工登录、选片并点播放；
   仅在 ``/watch/<id>`` 正片页确认与监控，不猜测播放入口。
+- ``disneyplus`` = Disney+（Edge，web 窗口）。详情页 ``/[locale/]browse/entity-<uuid>``、
+  播放页 ``/[locale/]play/<uuid>``（另有横幅给出的 ``movies|series/<slug>/<id>``、``video/<id>``），
+  登录页 ``/identity/login``。与 HBO/Netflix 同构：人工登录、选片、点播放，脚本只做只读确认与后续控制。
+  实测两条差异（见 AGENTS.md 的 Disney+ 一节）：正片 ``<video>`` 是 MSE 流、``duration`` 为
+  ``Infinity``（靠 ``videoWidth`` 与文件内序位识别）；内容时间在
+  ``timeline.info.playheadPositionMs``，与 ``currentTime`` 分离。
 """
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from urllib.parse import urlparse
 
@@ -35,6 +44,7 @@ from pv_page import feature_time as prime_feature_time
 PROVIDER_AWS = "aws"
 PROVIDER_HBO = "hbo"
 PROVIDER_NETFLIX = "netflix"
+PROVIDER_DISNEYPLUS = "disneyplus"
 DEFAULT_PROVIDER = PROVIDER_AWS
 
 
@@ -46,6 +56,11 @@ def _domain_matches(hostname: str, needed: tuple[str, ...]) -> bool:
 AWS_DOMAINS = ("primevideo.com",)
 HBO_DOMAINS = ("hbomax.com", "max.com")
 NETFLIX_DOMAINS = ("netflix.com",)
+# Disney+ 的路径首段可能是市场/语言前缀（``es-es``、``es-419``、``en-gb``），判据先跳过
+# locale 段再看内容段。``browse/entity-<uuid>`` 是已选定条目，``browse/page-<uuid>`` 是目录页。
+DISNEYPLUS_DOMAINS = ("disneyplus.com",)
+DISNEYPLUS_CONTENT_SEGMENTS = ("video", "movies", "series", "play")
+DISNEYPLUS_SIGNED_OUT_PREFIXES = ("login", "signup", "identity")
 # 详情页与播放页的路径前缀（实测来自 hbomax 首页链接普查）
 HBO_CONTENT_PREFIXES = ("show", "movie", "video/watch", "topical", "mini-series")
 
@@ -78,6 +93,57 @@ def _netflix_is_target_url(url: str) -> bool:
     parsed = urlparse(url)
     return _domain_matches((parsed.hostname or "").lower(), NETFLIX_DOMAINS) \
         and parsed.path.startswith("/watch/")
+
+
+# 市场/语言前缀：两字母国家码，可选带地区码（es-419 / en-gb / pt-br）。
+# 内容段（video/movies/series/browse）都不是这个形状，所以不会互相吃掉。
+_LOCALE_SEGMENT = re.compile(r"^[a-z]{2}(?:-[a-z0-9]{1,4})?$")
+
+
+def _disneyplus_segments(url: str) -> list[str]:
+    parts = [part for part in urlparse(url).path.split("/") if part]
+    if parts and _LOCALE_SEGMENT.match(parts[0]):
+        return parts[1:]
+    return parts
+
+
+def _disneyplus_is_target_url(url: str) -> bool:
+    """Disney+ 目标页判据：已选定条目的详情页或正片播放页。
+
+    真实链接形态（本机 Edge profile 的 history 实测 + 公开抓取）：
+    详情页 ``/browse/entity-<uuid>``、播放页 ``/play/<uuid>``，均带 ``es-es`` 一类市场前缀；
+    横幅入口还会给出 ``/movies/<slug>/<id>``、``/series/<slug>/<id>``、``/video/<id>``。
+    首页 ``/``、目录页 ``/browse/page-<uuid>``、登录页 ``/identity/login`` 都不算目标。
+    """
+    if not _domain_matches((urlparse(url).hostname or "").lower(), DISNEYPLUS_DOMAINS):
+        return False
+    parts = _disneyplus_segments(url)
+    if not parts:
+        return False
+    head = parts[0]
+    # 登录/注册类路径与内容页同主机，必须显式排除
+    if head in DISNEYPLUS_SIGNED_OUT_PREFIXES:
+        return False
+    if head in DISNEYPLUS_CONTENT_SEGMENTS:
+        return len(parts) >= 2
+    if head == "browse":
+        # entity- 是已选定条目，page- 是目录页
+        return len(parts) >= 2 and parts[1].startswith("entity-")
+    return False
+
+
+def _disneyplus_is_signed_out(state: dict[str, Any]) -> bool:
+    """Disney+ 登录页是 ``/identity/login/enter-email``；SPA 不返回可用的按钮文案。"""
+    url = str((state or {}).get("url") or "")
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    hostname = (parsed.hostname or "").lower()
+    if hostname.startswith(("auth.", "identity.")):
+        return True
+    parts = _disneyplus_segments(url)
+    return bool(parts) and parts[0] in DISNEYPLUS_SIGNED_OUT_PREFIXES
 
 
 def _aws_is_signed_out(state: dict[str, Any]) -> bool:
@@ -200,6 +266,31 @@ class Provider:
     no_trigger_error: str
     # 页面选不中目标时的错误码
     selection_error: str
+    # 「回到开头」后的收敛动作（worker 统一编排，四站各自装配）：
+    #   ensure_paused        —— 先读 ``paused`` 再决定是否按 Space（禁盲 toggle），
+    #                           读不到正片返回 None 且不按键；
+    #   controls_visible     —— 纯 DOM 探针（**绝不移动指针**）：进度条在页面上即视为控件展开；
+    #   wait_controls_hidden —— 轮询 ``controls_visible`` 等站点自动收回控件，超时返回 False；
+    #   ensure_playing       —— 原生 Space 恢复播放（frame 内兜底派发）。
+    ensure_paused: Callable[[Any], bool | None]
+    controls_visible: Callable[[Any], bool]
+    wait_controls_hidden: Callable[[Any], bool]
+    ensure_playing: Callable[[Any], bool]
+    # 停滞判据的时间窗（秒）：位置读数在这个窗口内一直没变才算停滞。
+    # 不能按「采样次数」算：位置读数的刷新粒度因站点而异，Disney+ 在 Chrome 上实测
+    # 有数秒空档（门控刷新），按 3 次采样判就会误报，而 `monitor_tick` 的位置就是用它
+    # 做判据，误报会把监控真的停掉（见 AGENTS.md）。默认 15s 对四站一致。
+    stall_window_seconds: float = 15.0
+    # 位置读数是否单调可信，决定「在推进」怎么判：
+    #   True  — Prime/HBO/Netflix：``currentTime`` 就是内容时间且单调，
+    #           用「严格递增 + ``readyState>=2``」判在播（原有语义，不变）；
+    #   False — Disney+：位置是站点内部的内容时间，刷新是门控的、还会小幅倒退
+    #           （Chrome 实测 227.04 → 223.03），所以改成「比见过的最好位置多走
+    #           ``progress_min_seconds``」；另外 MSE 的 ``duration`` 为 null，
+    #           `readyState` 也不能当单项判据。
+    monotonic_position: bool = True
+    # 非单调站点（Disney+）判定推进所需的最小前进量（秒）
+    progress_min_seconds: float = 2.0
 
 
 def _prime_seek_to_start(page: Any, snapshot: dict[str, Any] | None) -> dict[str, Any]:
@@ -323,6 +414,140 @@ def hover_visible_player(page: Any, settle_ms: int = 400) -> None:
         page.wait_for_timeout(settle_ms)
 
 
+# 「回到开头」之后的收敛序列（worker 统一编排，四站共用）：
+#   暂停 → 读落点 → 等进度栏自然消退 → 恢复播放。
+# 顺序不可换：暂停态位置冻结，落点读数才等于真实落点；而只有暂停且指针不动时
+# 站点才会自动收起进度栏（任何**真实位移**都会把隐藏计时重置）。
+CONTROLS_FADE_TIMEOUT_SECONDS = 10.0
+CONTROLS_FADE_POLL_MS = 500
+# 暂停/恢复各自的原生按键重试次数（每次间隔 1 秒，与实测的按键生效延迟同量级）
+CONTROL_KEY_ATTEMPTS = 6
+# 等控件自然收回的预算。实测（`tools/probe_controls_fade.py`，Disney+ Chrome，
+# 暂停与播放两种状态各一次，带正负对照）消退耗时 3.34s / 3.38s，且两种状态一致
+# （暂停不会常显）；轮询粒度 500ms，所以取埋 ~3 倍余量。
+# 另：真实流程里 `_settle_after_seek` 在暂停后还要 settle 5 秒才轮询，已经超过
+# 站点的隐藏时长，因此 `controls_fade_seconds` 常读到 0 —— 这是预期，不是假阴性。
+CONTROLS_FADE_TIMEOUT_SECONDS = 10.0
+CONTROLS_FADE_POLL_MS = 500
+
+
+def _media_feature_of(state: dict[str, Any] | None) -> dict[str, Any] | None:
+    """media 系（hbo/netflix/disneyplus）快照里的正片；与 provider.feature_state 同一取值。"""
+    return (state or {}).get("_feature")
+
+
+def _paused_of(page: Any, reader: Callable[[Any], dict[str, Any] | None],
+               feature_of: Callable[[dict[str, Any] | None], dict[str, Any] | None],
+               ) -> bool | None:
+    """``True``/``False`` = 暂停/在播；``None`` = 读不到正片（导航或换源中）。"""
+    feature = feature_of(reader(page))
+    if feature is None:
+        return None
+    return bool(feature.get("paused"))
+
+
+def _ensure_paused(page: Any, *, reader: Callable[[Any], dict[str, Any] | None],
+                   feature_of: Callable[[dict[str, Any] | None], dict[str, Any] | None],
+                   attempts: int = CONTROL_KEY_ATTEMPTS) -> bool | None:
+    """把播放钉在暂停态。已暂停时**零动作**：禁止盲 toggle。
+
+    stall（未 ``paused``、只是不推进）时按 Space 会把它暂停，所以每次按键前
+    必须先读 ``paused``。读不到正片（页面导航/换源）返回 ``None`` 且不按键——
+    那一下只会落到旧播放器上。
+    """
+    from media_probe import deep_key
+
+    for _attempt in range(attempts):
+        paused = _paused_of(page, reader, feature_of)
+        if paused is None:
+            return None
+        if paused:
+            return True
+        hover_visible_player(page, settle_ms=0)
+        page.keyboard.press("Space")
+        page.wait_for_timeout(1_000)
+    paused = _paused_of(page, reader, feature_of)
+    if paused is not None and not paused:
+        # 页面级 Space 全落空：在正片所在 frame 内兜底派发（与 HBO 的兜底同构）
+        deep_key(page, " ", "Space")
+        page.wait_for_timeout(1_500)
+        return _paused_of(page, reader, feature_of)
+    return paused
+
+
+def _ensure_playing(page: Any, *, reader: Callable[[Any], dict[str, Any] | None],
+                    feature_of: Callable[[dict[str, Any] | None], dict[str, Any] | None],
+                    attempts: int = CONTROL_KEY_ATTEMPTS) -> bool:
+    """恢复播放（与 ``_ensure_paused`` 同一套「先读后按」）。
+
+    恢复必须伴随一次真实位移：指针静止几秒后站点收回控件，此时页面级 Space 被丢弃
+    （实测不移动指针时 Space 暂停失败、ArrowLeft 连按 5 次无反应）。
+    """
+    from media_probe import deep_key
+
+    for _attempt in range(attempts):
+        paused = _paused_of(page, reader, feature_of)
+        if paused is not None and not paused:
+            return True
+        hover_visible_player(page, settle_ms=0)
+        page.keyboard.press("Space")
+        page.wait_for_timeout(1_000)
+    paused = _paused_of(page, reader, feature_of)
+    if paused is not None and not paused:
+        return True
+    deep_key(page, " ", "Space")
+    page.wait_for_timeout(1_500)
+    paused = _paused_of(page, reader, feature_of)
+    return paused is not None and not paused
+
+
+def _wait_controls_hidden(page: Any, *, controls_visible: Callable[[Any], bool],
+                          timeout: float = CONTROLS_FADE_TIMEOUT_SECONDS,
+                          poll_ms: int = CONTROLS_FADE_POLL_MS) -> bool:
+    """轮询等站点自动收回播放控件（进度栏）。
+
+    **轮询必须零鼠标输入**：判据是纯 DOM 探针（``page.evaluate``），任何
+    ``mouse.move`` 都会把站点的隐藏计时重置，于是永远等不到消退（实测）。
+    超时不抛错，只返回 ``False`` 交调用方打 WARN——控件没消退不该把「已回到
+    开头」变成失败，后面还有更准的判据。
+
+    实测（``tools/probe_controls_fade.py``，Disney+ Chrome）：带着正负对照 ——
+    原生位移唤出后探针必报可见，随后 3.34s（播放）/ 3.38s（暂停）自动收回，
+    两种状态一致。
+    """
+    waited = 0.0
+    while True:
+        if not controls_visible(page):
+            return True
+        if waited >= timeout:
+            return False
+        page.wait_for_timeout(poll_ms)
+        waited += poll_ms / 1000.0
+
+
+def _prime_controls_visible(page: Any) -> bool:
+    """Prime 的正片进度条是否在页面上（纯 DOM 扫描，不移动指针）。
+
+    不能用 ``pv_seek.find_scrubber``：它内部会 hover 唤控件，正好把隐藏计时重置，
+    等待消退就永远等不到。
+    """
+    from pv_seek import SCRUBBER_JS, safe_evaluate
+
+    candidates = safe_evaluate(page, SCRUBBER_JS) or []
+    return any(c.get("tag") == "input" and c.get("h", 0) <= 16 for c in candidates)
+
+
+def _media_controls_visible(page: Any) -> bool:
+    """media 系（hbo/netflix/disneyplus）的进度条是否在页面上（纯 DOM，零鼠标输入）。
+
+    Netflix 的 ``role=slider`` 手柄与 HBO/Disney+ 的细轨道都由 ``find_scrubber_deep``
+    覆盖；控件被收回时它连候选都读不到（实测缓冲/收回时 ``candidates: []``）。
+    """
+    from media_probe import find_scrubber_deep
+
+    return find_scrubber_deep(page, read_player(page))["bar"] is not None
+
+
 def _netflix_seek_to_start(page: Any, snapshot: dict[str, Any] | None) -> dict[str, Any]:
     """Netflix：轨道内松手提交 seek → 等它真正应用 → 恢复播放 → ArrowLeft 收进开头。
 
@@ -372,6 +597,429 @@ def _netflix_seek_to_start(page: Any, snapshot: dict[str, Any] | None) -> dict[s
             "applied": applied["position"], "apply_attempts": applied["attempts"],
             "resumed": resumed, "arrow_left_presses": arrow["arrow_left_presses"],
             "position": position, "paused": _feature_paused(page)}
+
+
+# Disney+ 把播放器对象挂在 <video> 上方的 React fiber 上（``seek(ms)``/``scrub``/``play``/
+# ``pause``，真实内容时间在 ``timeline.info.playheadPositionMs``）。这是站点内部 API，
+# 与仓库「不改页面、不注入行为脚本」的边界冲突，所以默认不启用：只在原生拖动拿不到
+# 进度条（实测形态未知）时作为最后手段，且只读取事实 + 调用站点自己的方法。
+DISNEYPLUS_PLAYER_JS = r"""() => {
+  const isPlayer = (value) => value && typeof value === 'object'
+    && typeof value.seek === 'function' && typeof value.scrub === 'function'
+    && typeof value.play === 'function' && typeof value.pause === 'function';
+  const fromObject = (value) => {
+    if (!value || typeof value !== 'object') return undefined;
+    let keys;
+    try { keys = Object.keys(value); } catch (error) { return undefined; }
+    for (const key of keys.slice(0, 60)) {
+      let candidate;
+      try { candidate = value[key]; } catch (error) { continue; }
+      if (isPlayer(candidate)) return candidate;
+    }
+    return undefined;
+  };
+  const fiberOf = (element) => {
+    let node = element;
+    while (node) {
+      const key = Object.keys(node).find(
+        (item) => item.startsWith('__reactFiber$') || item.startsWith('__reactInternalInstance$'));
+      if (key) return [node, node[key]];
+      node = node.parentElement;
+    }
+    return [null, null];
+  };
+  const climb = (fiber, visit) => {
+    let steps = 0;
+    while (fiber && steps < 400) {
+      steps++;
+      const hit = visit(fiber);
+      if (hit) return hit;
+      fiber = fiber.return;
+    }
+    return null;
+  };
+  const playerInFiber = (fiber) => {
+    let found = fromObject(fiber.memoizedProps);
+    let hook = fiber.memoizedState;
+    let hookSteps = 0;
+    while (hook && hookSteps < 20 && !found) {
+      found = fromObject(hook.memoizedState);
+      hook = hook.next;
+      hookSteps++;
+    }
+    if (!found && fiber.stateNode && typeof fiber.stateNode === 'object') {
+      found = fromObject(fiber.stateNode);
+    }
+    return found;
+  };
+  let host = null;
+  let player = null;
+  for (const video of document.querySelectorAll('video')) {
+    const [element, fiber] = fiberOf(video);
+    host = element;
+    player = climb(fiber, playerInFiber);
+    if (player) break;
+  }
+  if (!player) return {found: false, videos: document.querySelectorAll('video').length};
+  // 同一棵 fiber 上还有播放控制 context（含 seekTo），作为 seek 的兜底
+  const [, hostFiber] = host ? fiberOf(host) : [null, null];
+  const context = hostFiber ? fromObject(hostFiber.memoizedProps?.value) : undefined;
+  let positionMs = null;
+  try {
+    const raw = player.timeline?.info?.playheadPositionMs;
+    if (typeof raw === 'number' && isFinite(raw)) positionMs = raw;
+  } catch (error) { positionMs = null; }
+  return {found: true, positionMs, hasSeekTo: !!(context && typeof context.seekTo === 'function')};
+}"""
+
+DISNEYPLUS_SEEK_JS = r"""([targetMs, preferSeekTo]) => {
+  const isPlayer = (value) => value && typeof value === 'object'
+    && typeof value.seek === 'function' && typeof value.scrub === 'function'
+    && typeof value.play === 'function' && typeof value.pause === 'function';
+  const fromObject = (value) => {
+    if (!value || typeof value !== 'object') return undefined;
+    let keys;
+    try { keys = Object.keys(value); } catch (error) { return undefined; }
+    for (const key of keys.slice(0, 60)) {
+      let candidate;
+      try { candidate = value[key]; } catch (error) { continue; }
+      if (isPlayer(candidate)) return candidate;
+    }
+    return undefined;
+  };
+  const fiberOf = (element) => {
+    let node = element;
+    while (node) {
+      const key = Object.keys(node).find(
+        (item) => item.startsWith('__reactFiber$') || item.startsWith('__reactInternalInstance$'));
+      if (key) return [node, node[key]];
+      node = node.parentElement;
+    }
+    return [null, null];
+  };
+  const climb = (fiber, visit) => {
+    let steps = 0;
+    while (fiber && steps < 400) {
+      steps++;
+      const hit = visit(fiber);
+      if (hit) return hit;
+      fiber = fiber.return;
+    }
+    return null;
+  };
+  const playerInFiber = (fiber) => {
+    let found = fromObject(fiber.memoizedProps);
+    let hook = fiber.memoizedState;
+    let hookSteps = 0;
+    while (hook && hookSteps < 20 && !found) {
+      found = fromObject(hook.memoizedState);
+      hook = hook.next;
+      hookSteps++;
+    }
+    if (!found && fiber.stateNode && typeof fiber.stateNode === 'object') {
+      found = fromObject(fiber.stateNode);
+    }
+    return found;
+  };
+  let host = null;
+  let player = null;
+  for (const video of document.querySelectorAll('video')) {
+    const [element, fiber] = fiberOf(video);
+    host = element;
+    player = climb(fiber, playerInFiber);
+    if (player) break;
+  }
+  if (!player) return {ok: false, reason: 'player_object_not_found'};
+  if (preferSeekTo && host) {
+    const [, hostFiber] = fiberOf(host);
+    const context = hostFiber ? fromObject(hostFiber.memoizedProps?.value) : undefined;
+    if (context && typeof context.seekTo === 'function') {
+      context.seekTo(targetMs / 1000);
+      return {ok: true, mechanism: 'seekTo'};
+    }
+  }
+  player.seek(targetMs);
+  return {ok: true, mechanism: 'seek'};
+}"""
+
+# 提交后位置仍停在旧值：实测 Netflix 要几秒才应用（213.34 → 5.77），Disney+ 实测 2-4 秒
+DISNEYPLUS_APPLY_ATTEMPTS = 30
+DISNEYPLUS_AT_START_SECONDS = 2.0
+# ``player.seek(ms)`` 的**必要**前置条件：readyState >= 2。
+# 两次实测：ready=4 时 7/7 成功；ready=0 时 seek 返回 ok 但位置完全不动
+# （interface 侧 baseline_ms=303236、30 次重试后 applied 仍是 303.24）。
+# ready 在 Disney+ 上不是恒为 0/1 —— 大部分采样是 0/1、偶尔回到 4，所以要等它。
+DISNEYPLUS_READY_MIN = 2
+DISNEYPLUS_READY_ATTEMPTS = 40
+# 换源窗口内那次 seek 是竞争，不是确定失败：重试一次（实测 7/7 成功都是 ready=4 + src 未变）
+DISNEYPLUS_SEEK_ATTEMPTS = 2
+
+
+def _disneyplus_feature_video(player: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Disney+ 正片 ``<video>``：MSE 流没有可用 ``duration``，不能用时长当判据。
+
+    实测（``tools/probe_disney_detail.py`` 在 ``/es-es/play/<uuid>`` 上）：播放器同时挂着两个
+    ``<video>`` —— 一个是 0x0、``duration=null`` 的空壳（音频/广告槽），另一个是 1600x900、
+    正在播放、``src`` 为 ``blob:`` 的正片，两个的 ``duration`` 都是 ``null``：MSE 的
+    ``duration`` 为 ``Infinity``，探针的 ``isFinite`` 过滤把它变成 ``null``。
+    所以判据换成「有画面尺寸 + blob/MSE 源」，拿不到尺寸时才退回时长。
+    """
+    videos = (player or {}).get("videos") or []
+    def pixels(video: dict[str, Any]) -> int:
+        try:
+            width_text, height_text = str(video.get("size") or "0x0").split("x", 1)
+            return int(width_text) * int(height_text)
+        except ValueError:
+            return 0
+
+    sized = [video for video in videos if pixels(video) > 0]
+    pool = sized or [video for video in videos if (video.get("duration") or 0) > 0]
+    if not pool:
+        return None
+    return max(pool, key=lambda video: (pixels(video), video.get("ready") or 0))
+
+
+def _disneyplus_read_state(page: Any) -> dict[str, Any] | None:
+    snapshot = read_player(page)
+    if snapshot is None:
+        return None
+    probe = safe_probe(page)
+    feature = _disneyplus_feature_video(snapshot)
+    if feature is not None and probe is not None and probe.get("found"):
+        raw = probe.get("positionMs")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw):
+            # 正片身份确认打印要能看到两个时间：它们实测并不相等
+            feature = {**feature, "contentT": round(raw / 1000.0, 2),
+                       "playerApi": bool(probe.get("hasSeekTo"))}
+    return {**snapshot, "_feature": feature}
+
+
+def _disneyplus_time_of(state: dict[str, Any] | None) -> float | None:
+    """内容时间优先用 ``playheadPositionMs``，读不到才退回 ``currentTime``。
+
+    实测两者分离（同一次采样：``currentTime=20.03``、``playheadPositionMs=51362``）。
+    监控的推进/停滞判据必须用内容时间，否则拖到开头后相对于 MSE 基准的 ``currentTime``
+    会得出错误结论。
+    """
+    feature = (state or {}).get("_feature") or {}
+    content_time = feature.get("contentT")
+    return content_time if content_time is not None else feature.get("t")
+
+
+def _disneyplus_duration_of(feature: dict[str, Any]) -> float | None:
+    return feature.get("duration") or feature.get("contentDuration")
+
+
+def _disneyplus_identify(state: dict[str, Any] | None) -> str:
+    feature = (state or {}).get("_feature")
+    if feature is None:
+        return "feature=<none>"
+    return (
+        f"feature=[frame{feature['frame']} {feature['size']} dur={feature['duration']} "
+        f"t={feature['t']} contentT={feature.get('contentT')} "
+        f"muted={feature['muted']} ready={feature['ready']} paused={feature['paused']} "
+        f"err={feature['error']}]"
+    )
+
+
+def safe_probe(page: Any) -> dict[str, Any] | None:
+    """React fiber 探针；页面在导航时返回 None（不是「没有播放器」）。"""
+    try:
+        return page.evaluate(DISNEYPLUS_PLAYER_JS)
+    except PlaywrightError as exc:
+        print(f"[WARN] Disney+ player probe failed: {exc.__class__.__name__}")
+        return None
+
+
+def disneyplus_position(page: Any) -> float | None:
+    """位置读数优先级：播放器内部内容时间（毫秒）→ ``currentTime``。
+
+    Disney+ 的 ``currentTime`` 是 MediaSource 相对时间、可能不等于内容时间
+    （asbplayer PR #956），所以先用 ``timeline.info.playheadPositionMs``。
+    """
+    report = safe_probe(page)
+    raw = (report or {}).get("positionMs")
+    if report is not None and report.get("found") and isinstance(raw, (int, float)) \
+            and not isinstance(raw, bool):
+        return round(raw / 1000.0, 2)
+    from media_probe import sample_time
+
+    return sample_time(page)
+
+
+def _disneyplus_player_api_seek(page: Any) -> dict[str, Any]:
+    probe = safe_probe(page)
+    if probe is None or not probe.get("found"):
+        return {"ok": False, "reason": "player_object_not_found", "probe": probe}
+    try:
+        result = page.evaluate(DISNEYPLUS_SEEK_JS, [0, True])
+    except PlaywrightError as exc:
+        return {"ok": False, "reason": exc.__class__.__name__}
+    return {**(result or {}), "baseline_ms": probe.get("positionMs"),
+            "hasSeekTo": probe.get("hasSeekTo")}
+
+
+def _disneyplus_source_signature(state: dict[str, Any] | None) -> str | None:
+    """正片 ``src`` 的尾段。换源（新 blob）是 seek 失败的实测签名。"""
+    src = ((state or {}).get("_feature") or {}).get("src")
+    return str(src)[-24:] if src else None
+
+
+def _disneyplus_wait_ready(page: Any, *, attempts: int = DISNEYPLUS_READY_ATTEMPTS) -> dict[str, Any]:
+    """等正片 ``readyState >= 2`` 且内容时间可读，否则不发 seek。
+
+    实测依据（``shots/disney-seek.log`` 的三组对照 + 接口侧 422）：
+      - ``ready=4`` 时 ``player.seek(0)`` 7 次全成功（在播、暂停+ready4、暂停都成功，
+        与 ``paused`` 无关）；
+      - 两次失败都伴随 ``src`` 变成**新的 blob**、``readyState`` 掉到 0/1，之后再调 seek 也无反应；
+      - 接口侧失败的探针日志：只隔 3 秒、且第一次探测的 ``contentT`` 还是 ``None`` 就发起了 seek
+        —— 正好打在播放器换 MSE 源的窗口上，调用落到了换源前的旧 ``<video>`` 上。
+
+    **就绪门是两个条件，都在 Chrome 上实测过**（Edge 的对应现象是它根本不真正播放，见 AGENTS.md）：
+      - ``readyState >= 2`` 必须有：ready=4 时 ``player.seek(0)`` 生效
+        （Chrome 实测 303.31 → 0.2）；在 Edge 上 ready=0 时调用会返回 ``ok`` 但位置
+        **完全不动**（``baseline_ms=303236``、30 次重试后 ``applied`` 仍是 303.24，``src`` 未变）。
+        所以要**等**它，而不是把 0 当成可用状态（`DISNEYPLUS_READY_ATTEMPTS` 给了 20 秒预算）。
+      - ``src`` 在观察期内必须保持稳定：换源（新 blob）窗口里 seek 会落到旧 ``<video>`` 上，
+        那种失败交给下面的重试处理。
+    """
+    state: dict[str, Any] = {}
+    signature = None
+    for attempt in range(1, attempts + 1):
+        state = _disneyplus_read_state(page) or {}
+        feature = state.get("_feature") or {}
+        content_time = feature.get("contentT")
+        ready = feature.get("ready") or 0
+        mark = _disneyplus_source_signature(state)
+        if signature is None:
+            signature = mark
+        stable = mark is not None and mark == signature
+        if content_time is not None and ready >= DISNEYPLUS_READY_MIN and stable:
+            return {"ok": True, "attempts": attempt, "ready": ready,
+                    "contentT": content_time, "src": mark}
+        if not stable:
+            # 换了源：重置稳定基线，重新开始观察
+            signature = mark
+        page.wait_for_timeout(500)
+    feature = state.get("_feature") or {}
+    return {"ok": False, "reason": "player_not_ready", "attempts": attempts,
+            "ready": feature.get("ready"), "contentT": feature.get("contentT")}
+
+def _disneyplus_player_api_seek_to_start(page: Any) -> dict[str, Any]:
+    """站点播放器对象 seek(0) → 回读确认；撞上换源竞争就重试一次。
+
+    两个实测教训直接写进流程：① 先过就绪门（见 ``_disneyplus_wait_ready``），
+    ② 换源窗口内那次 seek 必须重试，而不是拿着失败结果去回读 15 秒。
+    """
+    probe = safe_probe(page)
+    if probe is None or not probe.get("found"):
+        return {"mechanism": "none", "ok": False, "reason": "player_object_not_found",
+                "player_api": {"ok": False, "reason": "player_object_not_found"}}
+    last: dict[str, Any] = {}
+    for attempt in range(1, DISNEYPLUS_SEEK_ATTEMPTS + 1):
+        readiness = _disneyplus_wait_ready(page)
+        if not readiness["ok"]:
+            return {"mechanism": "none", "ok": False, "reason": "player_not_ready",
+                    "readiness": readiness, "seek_attempts": attempt, "last": last}
+        before = _disneyplus_read_state(page) or {}
+        baseline = _disneyplus_time_of(before)
+        note = _disneyplus_player_api_seek(page)
+        if not note.get("ok"):
+            return {"mechanism": "none", "ok": False, "reason": note.get("reason"),
+                    "player_api": note, "readiness": readiness}
+        applied = _wait_for_disneyplus_position(page, baseline=baseline)
+        if applied["ok"]:
+            return {"mechanism": "player_api", "ok": True, "reason": None,
+                    "player_api": note, "api": note, "readiness": readiness,
+                    "baseline": applied["baseline"], "applied": applied["seconds"],
+                    "apply_attempts": applied["attempts"], "seek_attempts": attempt}
+        reloaded = _disneyplus_source_signature(before) \
+            != _disneyplus_source_signature(_disneyplus_read_state(page))
+        last = {"player_api": note, "api": note, "baseline": applied["baseline"],
+                "applied": applied["seconds"], "apply_attempts": applied["attempts"],
+                "readiness": readiness, "source_reloaded": reloaded}
+        if not reloaded:
+            break
+    return {"mechanism": "player_api", "ok": False,
+            "reason": "source_reload_race" if last.get("source_reloaded") else "did_not_reach_start",
+            "seek_attempts": DISNEYPLUS_SEEK_ATTEMPTS, "last": last, **last}
+
+
+def _wait_for_disneyplus_position(page: Any, *, attempts: int = DISNEYPLUS_APPLY_ATTEMPTS,
+                                 at_start: float = DISNEYPLUS_AT_START_SECONDS,
+                                 baseline: float | None = None) -> dict[str, Any]:
+    """等位置真的落到开头；读不到位置时 ``ok=False``（绝不把「未知」当成功）。
+
+    ``baseline`` 必须由**发起 seek 之前**的读数传入：默认自己重读会把上一次提交后的位置
+    当成基线，报出误导结论（接口侧那次实测报的 `348.15 → 362.81`、看起来「位置往上走」，
+    实际那个基线是 seek 之前的值，而 seek 根本没生效）。
+    """
+    if baseline is None:
+        baseline = disneyplus_position(page)
+    seconds: float | None = None
+    for attempt in range(1, attempts + 1):
+        page.wait_for_timeout(500)
+        seconds = disneyplus_position(page)
+        if seconds is None or seconds > at_start:
+            continue
+        if baseline is None or baseline <= at_start or seconds < baseline - 0.5:
+            return {"ok": True, "seconds": seconds, "baseline": baseline, "attempts": attempt}
+    return {"ok": False, "seconds": seconds, "baseline": baseline, "attempts": attempts}
+
+
+def _disneyplus_seek_to_start(page: Any, snapshot: dict[str, Any] | None,
+                              *, allow_player_api: bool = True) -> dict[str, Any]:
+    """Disney+：先拖原生进度条，轨道被测到「盖住」或压根找不到时退回站点播放器 API。
+
+    实测（``/es-es/play/<uuid>``，正片在播，见 ``tools/probe_disney_seek.py``）：
+      - 进度条 **能**定位到（``div.progress-bar__total-duration progress-bar__time-bar``
+        1432x4 @ y=681），但 ``elementFromPoint`` 命中的是 ``MAIN-APP-CONTROLS-OVERLAY``
+        （整个播放器区域都被它盖住），于是原生拖动**完全不生效**：按住期间三次采样
+        都是 56.98，松手后仍是 56.98，30 次重试都没变化。这与 HBO 的「信息浮层比真轨道更宽」
+        同类，只是 Disney+ 盖得更彻底 —— 所以这里不能拿「找到了轨道」当可拖动的依据，
+        要看候选自带的 ``hit`` 是否命中自身。
+      - 因此真正可用的提交入口是站点播放器对象（同 context 里实测 ``hasSeekTo=false``，
+        只有 ``player.seek(ms)``）。它算调用站点自己的接口，仍不改页面源码、不注入行为脚本，
+        但返回值用 ``mechanism="player_api"`` 明示，不与原生拖动混淆。
+    控件是悬停才出现，所以查找前先做一次真实鼠标位移；否则会把「控件未展开」误报成
+    ``scrubber_not_found``。
+    """
+    from media_probe import find_scrubber_deep
+    from pv_seek import drag_to_start
+
+    player = _disneyplus_read_state(page)
+    if (player or {}).get("_feature") is None:
+        return {"mechanism": "none", "ok": False, "reason": "no_player_on_this_page",
+                "player_api": {"ok": False, "reason": "no_player_on_this_page"}}
+    hover_visible_player(page, settle_ms=400)
+    scrubber = find_scrubber_deep(page, player)
+    if scrubber["bar"] is None:
+        # 再试一次悬停：控件收回/展开的时机不同，与 Netflix 的手柄重试同理
+        hover_visible_player(page, settle_ms=600)
+        scrubber = find_scrubber_deep(page, player)
+    bar = scrubber["bar"]
+    draggable = bar is not None and not str(bar.get("hit") or "").startswith("covered")
+    if draggable and bar is not None:
+        drag = drag_to_start(page, bar, sample=lambda: disneyplus_position(page))
+        applied = _wait_for_disneyplus_position(page)
+        return {"mechanism": "drag", "ok": applied["ok"],
+                "reason": None if applied["ok"] else "did_not_reach_start",
+                "drag": drag, "scrubber": scrubber["bar"],
+                "baseline": applied["baseline"], "applied": applied["seconds"],
+                "apply_attempts": applied["attempts"]}
+
+    if not allow_player_api:
+        return {"mechanism": "none", "ok": False, "reason": "scrubber_not_found",
+                "candidates": scrubber.get("candidates", []),
+                "player_api": {"ok": False, "reason": "player_api_disabled"}}
+    result = _disneyplus_player_api_seek_to_start(page)
+    if result.get("player_api") is None:
+        result["player_api"] = {"ok": False, "reason": result.get("reason")}
+    result["candidates"] = scrubber.get("candidates", [])
+    if result["mechanism"] == "player_api":
+        result.setdefault("drag_skipped", None if bar is None else "track_covered")
+        result.setdefault("scrubber", bar)
+    return result
 
 
 def _find_netflix_scrubber(page: Any) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
@@ -465,24 +1113,9 @@ def _wait_for_position_drop(page: Any, sample_time: Any, before: float | None,
 
 
 def _wait_for_netflix_playback(page: Any) -> bool:
-    """等播放恢复：页面级 Space 最多试 ``NETFLIX_RESUME_ATTEMPTS`` 次，
-    落空时在正片所在 frame 内派发（与 HBO 的兜底同构）。"""
-    from media_probe import deep_key
-
-    for _attempt in range(NETFLIX_RESUME_ATTEMPTS):
-        feature = feature_video(read_player(page))
-        if feature is not None and not feature.get("paused"):
-            return True
-        hover_visible_player(page, settle_ms=0)
-        page.keyboard.press("Space")
-        page.wait_for_timeout(1_000)
-    feature = feature_video(read_player(page))
-    if feature is not None and not feature.get("paused"):
-        return True
-    deep_key(page, " ", "Space")
-    page.wait_for_timeout(1_500)
-    feature = feature_video(read_player(page))
-    return bool(feature is not None and not feature.get("paused"))
+    """等播放恢复（Netflix）：与 Provider.ensure_playing 同一实现，按键预算按实测取 12 次。"""
+    return _ensure_playing(page, reader=_media_read_state, feature_of=_media_feature_of,
+                           attempts=NETFLIX_RESUME_ATTEMPTS)
 
 
 def _prime_read_state(page: Any) -> dict[str, Any] | None:
@@ -499,6 +1132,15 @@ def _prime_page_ready(page: Any) -> bool:
     """AWS 详情页：正片播放器出现即可操作（不要求已开始播放）。"""
     state = read_state(page)
     return state is not None and feature_state(state) is not None
+
+
+def _disneyplus_page_ready(page: Any) -> bool:
+    """Disney+ 就绪判据：正片 ``<video>``（带画面尺寸）出现即可。
+
+    不能用 HBO 那套 ``[data-testid=play_button]``（HBO 专属），也不能靠时长：
+    Disney+ 正片是 MSE 流，``duration`` 为 ``Infinity``/``null``。
+    """
+    return _disneyplus_feature_video(read_player(page)) is not None
 
 
 def _media_page_ready(page: Any) -> bool:
@@ -543,6 +1185,10 @@ PROVIDERS: dict[str, Provider] = {
         snapshot_unreadable=_never_unreadable,
         no_trigger_error="play_trigger_not_found",
         selection_error="selection_not_ready",
+        ensure_paused=partial(_ensure_paused, reader=_prime_read_state, feature_of=feature_state),
+        controls_visible=_prime_controls_visible,
+        wait_controls_hidden=partial(_wait_controls_hidden, controls_visible=_prime_controls_visible),
+        ensure_playing=partial(_ensure_playing, reader=_prime_read_state, feature_of=feature_state),
     ),
     PROVIDER_HBO: Provider(
         id=PROVIDER_HBO,
@@ -570,6 +1216,10 @@ PROVIDERS: dict[str, Provider] = {
         snapshot_unreadable=_media_snapshot_unreadable,
         no_trigger_error="manual_selection_required",
         selection_error="hbo_page_not_selected",
+        ensure_paused=partial(_ensure_paused, reader=_media_read_state, feature_of=_media_feature_of),
+        controls_visible=_media_controls_visible,
+        wait_controls_hidden=partial(_wait_controls_hidden, controls_visible=_media_controls_visible),
+        ensure_playing=partial(_ensure_playing, reader=_media_read_state, feature_of=_media_feature_of),
     ),
     PROVIDER_NETFLIX: Provider(
         id=PROVIDER_NETFLIX,
@@ -595,8 +1245,57 @@ PROVIDERS: dict[str, Provider] = {
         player_error=_media_player_error,
         content_error=_media_content_error,
         snapshot_unreadable=_media_snapshot_unreadable,
+        ensure_paused=partial(_ensure_paused, reader=_media_read_state, feature_of=_media_feature_of),
+        controls_visible=_media_controls_visible,
+        wait_controls_hidden=partial(_wait_controls_hidden, controls_visible=_media_controls_visible),
+        # Netflix 的恢复实测要试很多次（控件收回时页面级 Space 被丢弃），预算沿用旧的 12 次
+        ensure_playing=partial(_ensure_playing, reader=_media_read_state,
+                               feature_of=_media_feature_of, attempts=NETFLIX_RESUME_ATTEMPTS),
         no_trigger_error="manual_selection_required",
         selection_error="netflix_page_not_selected",
+    ),
+    PROVIDER_DISNEYPLUS: Provider(
+        id=PROVIDER_DISNEYPLUS,
+        label="Disney+",
+        home_url="https://www.disneyplus.com/home",
+        host_domains=DISNEYPLUS_DOMAINS,
+        launch_modes=("web",),
+        # 用户实机结论：Edge 上 Disney+ 表现为「切片请求成功但画面不播」，
+        # 换成 Chrome 就没这个问题。Chrome 排在前 = 默认首选；保留 edge 不破坏已有调用方。
+        # 两个浏览器各自需要一次人工登录（cookie 无法搬运）。
+        browsers=("chrome", "edge"),
+        default_url=None,
+        # SPA：实测三站的可操作控件都比 domcontentloaded 晚十几秒，预算沿用 media 站点的 60s。
+        # Disney+ 自己的就绪耗时尚未实测，见 docs/PLAYBACK_AGENT_PROTOCOL.md 的未验证清单。
+        page_ready_timeout=60.0,
+        page_ready=_disneyplus_page_ready,
+        is_target_url=_disneyplus_is_target_url,
+        is_signed_out=_disneyplus_is_signed_out,
+        dismiss_consent=_no_consent,
+        # 与 HBO/Netflix 同构：登录、选片、点播放交给人工，脚本只做只读确认与后续控制。
+        auto_play=False,
+        seek=True,
+        seek_to_start=_disneyplus_seek_to_start,
+        read_state=_disneyplus_read_state,
+        feature_state=lambda state: (state or {}).get("_feature"),
+        time_of=_disneyplus_time_of,
+        identify=_disneyplus_identify,
+        duration_of=_disneyplus_duration_of,
+        player_error=_media_player_error,
+        content_error=_media_content_error,
+        snapshot_unreadable=_media_snapshot_unreadable,
+        no_trigger_error="manual_selection_required",
+        selection_error="disneyplus_page_not_selected",
+        ensure_paused=partial(_ensure_paused, reader=_disneyplus_read_state,
+                              feature_of=_media_feature_of),
+        controls_visible=_media_controls_visible,
+        wait_controls_hidden=partial(_wait_controls_hidden, controls_visible=_media_controls_visible),
+        ensure_playing=partial(_ensure_playing, reader=_disneyplus_read_state,
+                               feature_of=_media_feature_of),
+        # 位置是站点内部的内容时间，门控刷新 + 小幅倒退，不能按严格递增判推进
+        stall_window_seconds=15.0,
+        monotonic_position=False,
+        # 实测位置读数刷新空档最长 12s（1s 采样 45 次），15s 才不会被门控刷新误判成停滞
     ),
 }
 

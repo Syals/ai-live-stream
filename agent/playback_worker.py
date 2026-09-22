@@ -39,6 +39,7 @@ from playback_recovery import (
     utc_now as recovery_utc_now,
 )
 from providers import (
+    CONTROLS_FADE_TIMEOUT_SECONDS,
     DEFAULT_PROVIDER,
     PROVIDER_CHOICES,
     Provider,
@@ -64,6 +65,9 @@ DEFAULT_SAMPLE_INTERVAL_SECONDS = 5.0
 MIN_SAMPLE_INTERVAL_SECONDS = 2.0
 MAX_SAMPLE_INTERVAL_SECONDS = 60.0
 STALL_SAMPLE_LIMIT = 3
+# 回到开头后先把播放钉在暂停态再读落点：这 5 秒给异步 seek 落地/页面重载留余量。
+# 暂停态位置冻结，等多久都不会把落点读漂。
+SEEK_SETTLE_MS = 5_000
 RECOVERY_RETRY_DELAYS_SECONDS = (5, 10, 20)
 WINDOW_METRICS_JS = """() => ({innerHeight: window.innerHeight, documentFullscreen: Boolean(document.fullscreenElement)})"""
 
@@ -150,6 +154,8 @@ class PlaybackWorker:
         self.next_sample_at: float | None = None
         self.target_url: str | None = None
         self.last_position: float | None = None
+        # 停滞判据的时间基准（与 provider.stall_window_seconds 配合）
+        self.last_advance_at: float | None = None
         self.stall_samples = 0
         self.last_observed_status: str | None = None
         self.recovery_history: list[dict[str, Any]] = []
@@ -396,7 +402,10 @@ class PlaybackWorker:
                 )
             browser = "edge"
         else:
-            browser = requested_browser or "edge"
+            # 默认跟 provider 的首选浏览器走：Disney+ 实测 Edge 上「切片请求成功但画面不播」
+            # （readyState 长期 0/1、内容时间冻结），所以它把 chrome 排在第一位；
+            # aws/hbo/netflix 的首位仍是 edge，行为与改造前完全一致。
+            browser = requested_browser or provider.browsers[0]
             if browser not in BROWSER_CHOICES:
                 raise CommandError(
                     "invalid_browser",
@@ -506,6 +515,7 @@ class PlaybackWorker:
         latest: dict[str, Any] | None = None
         unreadable_samples = 0
         observed_pages: list[str] = []
+        best_position: float | None = None
         for attempt in range(attempts):
             if self.cancel_requested.is_set():
                 raise OperationCancelled()
@@ -526,20 +536,37 @@ class PlaybackWorker:
                 self.page = candidate
                 page = candidate
                 feature = provider.feature_state(state)
-                # Provider.time_of 的输入形状在 AWS（完整 snapshot）与 HBO（feature）间不同；
-                # 启动确认已取得统一的 feature，直接读它避免把正在推进的正片误判为 None。
-                position = feature.get("t") if feature is not None else None
+                # 位置必须用 provider.time_of：Disney+ 的 feature["t"] 是恒为 20 的
+                # currentTime（实测），用它判「是否推进」永远不成立（monitor/start 报 422）。
+                # time_of 对 aws/hbo/netflix 与 feature["t"] 等价（aws 读 featurePlayer.time）。
+                position = provider.time_of(state)
                 self.debug("startup_probe", attempt=attempt + 1, url=candidate.url,
                            feature=feature, videos=state.get("videos", []))
                 duration = provider.duration_of(feature) if feature is not None else None
                 matches_duration = minimum_duration is None or (
                     duration is not None and duration >= minimum_duration
                 )
-                if feature and matches_duration and feature.get("ready", 0) >= 2 and position is not None and position > 0:
-                    if previous is not None and position > previous:
-                        return state
-                    previous = position
+                # `ready>=2` 只能是 Prime/HBO/Netflix 的判据：Disney+ 的 MSE 播放器实测
+                # readyState 常常就是 0/1（片源在播期间全采样 {0,1}）。
+                ready_enough = (feature or {}).get("ready", 0) >= 2 \
+                    or not provider.monotonic_position
+                if feature and matches_duration and ready_enough and position is not None \
+                        and position > 0:
                     latest = state
+                    if provider.monotonic_position:
+                        if previous is not None and position > previous:
+                            return state
+                        previous = position
+                    else:
+                        # 非单调站点：内容时间门控刷新（实测空档 3s/4s/12s）且会小幅倒退，
+                        # 所以按「比见过的最好位置多走 progress_min_seconds」判推进；
+                        # 首次采样只建立基线（否则会把基线本身当成推进）。
+                        if best_position is None:
+                            best_position = position
+                        elif position >= best_position + provider.progress_min_seconds:
+                            return state
+                        elif position > best_position:
+                            best_position = position
                 break
             page.wait_for_timeout(3_000)
         raise CommandError(
@@ -666,26 +693,21 @@ class PlaybackWorker:
             if start_mode == "from_start":
                 with self.automation_log_to_stderr():
                     seek_result = provider.seek_to_start(page, started)
-                page.wait_for_timeout(5_000)
-                after_seek = provider.read_state(page)
-                after_seek_position = provider.time_of(after_seek)
-                landed_at_start = not provider.snapshot_unreadable(after_seek) \
-                    and after_seek_position is not None and after_seek_position <= AT_START_SECONDS
-                if not seek_result.get("ok") or not landed_at_start:
-                    raise CommandError(
-                        "start_from_beginning_failed",
-                        "The feature player did not reach the beginning after starting playback.",
-                        {"seek_result": seek_result, "after_seek": after_seek,
-                         "after_seek_position": after_seek_position,
-                         "landed_at_start": landed_at_start},
-                    )
-                self.last_position = after_seek_position
+                settle = self._settle_after_seek(page, seek_result)
+                self.last_position = settle["after_seek_position"]
+                self.last_advance_at = time.monotonic()
                 self.stall_samples = 0
                 expected_duration = provider.duration_of(provider.feature_state(started) or {})
-                minimum_duration = expected_duration * 0.5 if expected_duration is not None else None
+                # Disney+ 是 MSE 流，duration 永远为 None；拿不到时长就不拿它当门槛
+                # （否则 matches_duration 恒为假，seek 完成后又报 playback_did_not_advance）
+                minimum_duration = expected_duration * 0.5 if expected_duration else None
                 started = self._wait_for_advance(page, minimum_duration=minimum_duration)
                 action = {**action, "start_mode": start_mode,
-                          "seek_to_start": {"mechanism": seek_result.get("mechanism")}}
+                          "seek_to_start": {"mechanism": seek_result.get("mechanism"),
+                                            "paused_before_wait": settle["paused_before_wait"],
+                                            "controls_hidden": settle["controls_hidden"],
+                                            "controls_fade_seconds": settle["controls_fade_seconds"],
+                                            "resumed": settle["resumed"]}}
             else:
                 action = {**action, "start_mode": start_mode}
             if fullscreen:
@@ -709,6 +731,7 @@ class PlaybackWorker:
         self.detail_url = selected_detail_url
         self.target_url = started.get("url")
         self.last_position = provider.time_of(started)
+        self.last_advance_at = time.monotonic()
         self.stall_samples = 0
         self.last_observed_status = "playing"
         self.recovery_history = [{"at": utc_now(), "result": "started", **action}]
@@ -734,6 +757,52 @@ class PlaybackWorker:
         }
         self.event("monitor_started", metadata=metadata)
         return {**self._browser_data(), "metadata": metadata}
+
+    def _settle_after_seek(self, page: Page, seek_result: dict[str, Any]) -> dict[str, Any]:
+        """回到开头后的收敛序列：暂停 → 读落点 → 等进度栏消退 → 恢复播放。
+
+        顺序不可换：暂停态位置冻结，落点读数才等于真实落点；而只有暂停且指针不动时
+        站点才会自动收起进度栏（任何真实位移都会把隐藏计时重置）。
+        """
+        with self.automation_log_to_stderr():
+            paused_before_wait = self.provider.ensure_paused(page)
+        page.wait_for_timeout(SEEK_SETTLE_MS)
+        seeked_at = time.monotonic()
+        after_seek = self.provider.read_state(page)
+        after_seek_position = self.provider.time_of(after_seek)
+        # 落点阀值必须把「已经播了多久」算进去：固定 5 秒后再要求 <= 2.0 秒，
+        # 只在 seek 之后就停住的站点成立。Disney+ 实测 seek 在 0.2 秒内生效且
+        # 立刻继续播，5 秒后读到 5.26 秒 → 被误判为「没回到开头」（机制明明报了 ok）；
+        # ensure_paused 未生效时（读不到正片/按键落空）播放仍在推进，同样要算进去。
+        elapsed_since_seek = time.monotonic() - seeked_at
+        landed_at_start = not self.provider.snapshot_unreadable(after_seek) \
+            and after_seek_position is not None \
+            and after_seek_position <= AT_START_SECONDS + elapsed_since_seek
+        if not seek_result.get("ok") or not landed_at_start:
+            raise CommandError(
+                "start_from_beginning_failed",
+                "The feature player did not reach the beginning after starting playback.",
+                {"seek_result": seek_result, "after_seek": after_seek,
+                 "after_seek_position": after_seek_position,
+                 "landed_at_start": landed_at_start,
+                 "elapsed_since_seek": round(elapsed_since_seek, 2)},
+            )
+        # 等进度栏自然消退：纯 DOM 轮询（零鼠标输入）。超时只警告——控件没消退
+        # 不该把「已回到开头」变成失败，本轮已经用暂停态的落点读过判据了。
+        # 耗时写进元数据：它既是「消退了多久」的证据，也是校准预算的唯一依据。
+        fade_started_at = time.monotonic()
+        controls_hidden = self.provider.wait_controls_hidden(page)
+        controls_fade_seconds = round(time.monotonic() - fade_started_at, 2)
+        if not controls_hidden:
+            self.log(f"playback controls did not fade within "
+                     f"{CONTROLS_FADE_TIMEOUT_SECONDS}s; resuming playback anyway")
+        with self.automation_log_to_stderr():
+            resumed = self.provider.ensure_playing(page)
+        return {"after_seek": after_seek, "after_seek_position": after_seek_position,
+                "paused_before_wait": paused_before_wait,
+                "controls_hidden": controls_hidden,
+                "controls_fade_seconds": controls_fade_seconds,
+                "resumed": resumed}
 
     def _attach_network_observers(self, page: Page) -> None:
         """记录真实 HTTP 失败；仅媒体相关失败可直接判为播放网络中断。"""
@@ -889,7 +958,10 @@ class PlaybackWorker:
                 self.stall_samples += 1
                 self._emit_observation("playback_heartbeat", snapshot, "feature_player_missing")
             elif feature.get("paused"):
+                # 暂停是合法状态，不能当停滞：否则用户暂停超过 stall_window 就会误发
+                # playback_interrupted（Chrome 上 paused 是可靠的，实测干净地在 true/false 间切）。
                 self.stall_samples = 0
+                self.last_advance_at = time.monotonic()
                 self._emit_observation("playback_heartbeat", snapshot, "paused")
                 if self.last_observed_status != "paused":
                     self.event("playback_paused", snapshot=snapshot)
@@ -897,6 +969,7 @@ class PlaybackWorker:
             else:
                 position = provider.time_of(snapshot)
                 duration = provider.duration_of(feature)
+                now = time.monotonic()
                 if (
                     position is not None
                     and duration is not None
@@ -908,11 +981,36 @@ class PlaybackWorker:
                     self.state = WorkerState.BROWSER_OPEN
                     self._emit_observation("playback_ended", snapshot, "ended")
                     return
-                if position is not None and (
-                    self.last_position is None or position > self.last_position + 0.1
-                ):
+                if provider.monotonic_position:
+                    advanced = position is not None and (
+                        self.last_position is None
+                        or position > self.last_position + 0.1
+                    )
+                else:
+                    # 内容时间门控刷新且会小幅倒退，所以要求比见过的最好位置多走一段
+                    advanced = position is not None and (
+                        self.last_position is None
+                        or position >= self.last_position + provider.progress_min_seconds
+                    )
+                # 读数空档内绝不累计停滞：Disney+ 实测有空档 12s，而 STALL_SAMPLE_LIMIT
+                # 在 2s 间隔下只容忍 6s，不靠窗口兜住就会把“读数没刷新”当成停播。
+                within_window = self.last_advance_at is None or (
+                    now - self.last_advance_at < provider.stall_window_seconds
+                )
+                if advanced and position is not None:
                     self.last_position = position
+                    self.last_advance_at = now
                     self.stall_samples = 0
+                    self.last_observed_status = "playing"
+                    self._emit_observation("playback_heartbeat", snapshot, "playing")
+                elif position is not None and (
+                    self.last_position is None or position > self.last_position
+                ):
+                    # 在走但不够一个判定步长：更新记录值，仍算在播
+                    self.last_position = position
+                    self.last_observed_status = "playing"
+                    self._emit_observation("playback_heartbeat", snapshot, "playing")
+                elif within_window:
                     self.last_observed_status = "playing"
                     self._emit_observation("playback_heartbeat", snapshot, "playing")
                 else:
@@ -920,7 +1018,15 @@ class PlaybackWorker:
                     self.last_observed_status = "stalled"
                     self._emit_observation("playback_heartbeat", snapshot, "not_advancing")
 
-        if self.stall_samples >= STALL_SAMPLE_LIMIT:
+        # 时间窗（而非采样次数）：provider 的位置读数刷新粒度不同，Disney+ 实测有空档 12s
+        stalled_for = None
+        if self.last_advance_at is not None:
+            stalled_for = time.monotonic() - self.last_advance_at
+        if self.stall_samples >= STALL_SAMPLE_LIMIT or (
+            self.last_observed_status == "stalled"
+            and stalled_for is not None
+            and stalled_for >= provider.stall_window_seconds
+        ):
             self._escalate("playback_stalled", snapshot)
             return
         self.next_sample_at = time.monotonic() + self.sample_interval_seconds
