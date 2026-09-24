@@ -73,6 +73,12 @@ WINDOW_METRICS_JS = """() => ({innerHeight: window.innerHeight, documentFullscre
 
 
 def enter_browser_fullscreen(page: Page) -> dict[str, Any]:
+    """对标题匹配的 Chrome 窗口发送 F11 进入全屏，并验证是否真的进入。
+
+    以 innerHeight 增幅 >=60 且无 document.fullscreenElement 判定成功（F11 是
+    浏览器 UI 全屏，非 DOM 全屏）；窗口身份不唯一或验证异常时返回 entered=False
+    及原因，不抛异常，由调用方转成 fullscreen_failed。
+    """
     expected_title = page.title()
     page.bring_to_front()
     before = page.evaluate(WINDOW_METRICS_JS)
@@ -93,6 +99,8 @@ MessageListener = Callable[[dict[str, Any]], None]
 
 @dataclass
 class CommandEnvelope:
+    """HTTP 适配器的命令信封：命令本体 + 容量 1 的回执队列。"""
+
     command: dict[str, Any]
     reply: queue.Queue[dict[str, Any]]
 
@@ -109,6 +117,8 @@ class CommandError(Exception):
     """可预期的协议或播放状态错误。"""
 
     def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
+        """构造可预期错误：code 进入协议 error.code，message 为人类可读描述，
+        details 为可选的结构化上下文（如页面列表、可选值）。"""
         super().__init__(message)
         self.code = code
         self.details = details or {}
@@ -119,6 +129,7 @@ class OperationCancelled(Exception):
 
 
 def utc_now() -> str:
+    """返回当前 UTC 时间的 ISO 8601 字符串，用于协议消息的时间戳。"""
     return datetime.now(timezone.utc).isoformat()
 
 
@@ -131,6 +142,8 @@ class PlaybackWorker:
         stderr: TextIO,
         on_event: MessageListener | None = None,
     ) -> None:
+        """初始化协议通道与全部会话/监控状态；stdout 为 None 时不输出协议消息
+        （HTTP 模式复用），on_event 为可选的旁路事件观察者（HTTP 服务用）。"""
         self.stdout = stdout
         self.stderr = stderr
         self.on_event = on_event
@@ -163,6 +176,7 @@ class PlaybackWorker:
         self.network_failures: list[dict[str, Any]] = []
         self._network_observer_page: Page | None = None
         self.recovery_store = RecoveryStore()
+        self.recovery_owner = "host"
         self.debug_enabled = False
         self.debug_log_path = default_debug_log_path()
 
@@ -183,11 +197,14 @@ class PlaybackWorker:
                 self.log(f"event observer failed: {exc.__class__.__name__}")
 
     def log(self, message: str) -> None:
+        """向 stderr 写一行带前缀的日志并立即 flush。"""
         self.stderr.write(f"[playback_worker] {message}\n")
         self.stderr.flush()
 
     @staticmethod
     def _debug_value(value: Any, key: str = "") -> Any:
+        """递归脱敏调试数据：dict/list 展开遍历，src 或以 url 结尾的字符串值
+        经 safe_url 去 query/fragment，其余原样保留。"""
         if isinstance(value, dict):
             return {str(item_key): PlaybackWorker._debug_value(item_value, str(item_key))
                     for item_key, item_value in value.items()}
@@ -198,6 +215,8 @@ class PlaybackWorker:
         return value
 
     def debug(self, event: str, **data: Any) -> None:
+        """未开调试时零开销直接返回；开启则把事件追加写入调试日志（JSONL），
+        写失败只记 stderr，不影响自动化。"""
         if not getattr(self, "debug_enabled", False):
             return
         try:
@@ -210,9 +229,12 @@ class PlaybackWorker:
             self.log(f"debug log write failed: {exc.__class__.__name__}")
 
     def get_debug_settings(self) -> dict[str, Any]:
+        """返回调试开关状态与日志路径，供 /v1/debug GET 查看。"""
         return {"enabled": self.debug_enabled, "log_path": str(self.debug_log_path)}
 
     def set_debug(self, params: dict[str, Any]) -> dict[str, Any]:
+        """开启/关闭调试日志；enabled 非布尔时抛 invalid_debug_enabled，
+        成功后返回与 get_debug_settings 相同的结构。"""
         enabled = params.get("enabled")
         if not isinstance(enabled, bool):
             raise CommandError("invalid_debug_enabled", "enabled must be a boolean.")
@@ -234,6 +256,8 @@ class PlaybackWorker:
         data: dict[str, Any] | None = None,
         error: CommandError | None = None,
     ) -> dict[str, Any]:
+        """构造 result 协议消息：成功带 data，失败必带 CommandError（否则抛
+        RuntimeError 防御性地暴露编程错误）。"""
         payload: dict[str, Any] = {"type": "result", "request_id": request_id, "ok": ok}
         if ok:
             payload["data"] = data or {}
@@ -255,21 +279,26 @@ class PlaybackWorker:
         data: dict[str, Any] | None = None,
         error: CommandError | None = None,
     ) -> None:
+        """构造并立即 emit 一条 result 消息（保留的通用发结果接口）。"""
         self.emit(self._result_payload(request_id, ok=ok, data=data, error=error))
 
     def event(self, event: str, **data: Any) -> None:
+        """发出一条带当前 session_id 的事件消息（type=event，会触发 on_event）。"""
         self.emit({"type": "event", "event": event, "session_id": self.session_id, **data})
 
     def start_runtime(self) -> None:
+        """启动 Playwright 驱动进程；只能由核心线程在监听命令之前调用一次。"""
         self.playwright = sync_playwright().start()
         self.log("Playwright runtime started")
 
     def _pages(self) -> list[Page]:
+        """列出当前 context 中未关闭的页面；无 context 时返回空列表。"""
         if self.context is None:
             return []
         return [page for page in self.context.pages if not page.is_closed()]
 
     def _page_list(self) -> list[dict[str, str]]:
+        """返回各页面的 (url, title) 摘要；导航中读不到 title 时记 <navigating>。"""
         pages: list[dict[str, str]] = []
         for page in self._pages():
             try:
@@ -279,6 +308,8 @@ class PlaybackWorker:
         return pages
 
     def _browser_data(self) -> dict[str, Any]:
+        """汇总当前会话快照：session/状态/provider/窗口/页面列表/观看 profile，
+        作为多数命令返回值与 browser_opened 事件的公共部分。"""
         return {
             "session_id": self.session_id,
             "state": self.state.value,
@@ -294,6 +325,8 @@ class PlaybackWorker:
         }
 
     def _selected_detail_page(self) -> Page:
+        """选出唯一的 provider 目标详情页；无目标页或多个目标页均抛 CommandError
+        （provider.selection_error / ambiguous_selection），强制调用方保持单标签。"""
         provider = self.provider
         candidates = [page for page in self._pages() if provider.is_target_url(page.url)]
         if len(candidates) == 1:
@@ -312,11 +345,16 @@ class PlaybackWorker:
         )
 
     def _require_context(self) -> BrowserContext:
+        """返回当前 BrowserContext；未开浏览器时抛 browser_not_open。"""
         if self.context is None:
             raise CommandError("browser_not_open", "Open the browser before sending this command.")
         return self.context
 
     def _close_browser(self, *, reason: str, emit_event: bool) -> None:
+        """彻底重置会话状态并关闭 context（异常只记日志），可选发 browser_closed。
+
+        同步设置 cancel_requested，令仍在进行中的启动流程尽快取消。
+        """
         self.monitoring = False
         self.next_sample_at = None
         self.cancel_requested.set()
@@ -355,6 +393,12 @@ class PlaybackWorker:
             )
 
     def open_browser(self, params: dict[str, Any]) -> dict[str, Any]:
+        """打开唯一的浏览器会话：校验 provider/display_target/launch_mode/browser
+        组合，定位窗口到指定显示器，等待页面 ready 后进入 BROWSER_OPEN 态。
+
+        任一步骤失败都会关闭已启动的 context 并抛带错误码的 CommandError；
+        成功时发 browser_opened 事件并返回会话快照。
+        """
         if self.context is not None:
             raise CommandError(
                 "session_already_open",
@@ -577,7 +621,22 @@ class PlaybackWorker:
         )
 
     def start_playback_monitor(self, params: dict[str, Any]) -> dict[str, Any]:
+        """启动一轮播放监控生命周期：校验参数与状态机约束，可选恢复上次中断
+        目标（recovery_target 命中时导航到 detail_url），点播放/确认人工播放，
+        可选 seek 回开头，可选进全屏，最后进入 MONITORING 并发 monitor_started。
+
+        生命周期约束：Agent 拥有恢复时宿主不得 start（除非带 _agent_recovery）；
+        interrupted_waiting 态必须先 stop_monitor；校验失败抛 CommandError 且
+        状态回退到 BROWSER_OPEN。恢复成功时 mark_recovery_succeeded 收敛审计态。
+        """
         context = self._require_context()
+        active_recovery = self.recovery_store.load().get("last_interruption") or {}
+        if (getattr(self, "recovery_owner", "host") == "agent"
+                and active_recovery.get("agent_managed")
+                and active_recovery.get("session_id") == self.session_id
+                and active_recovery.get("recovery_status") in ("pending", "attempting")
+                and not params.get("_agent_recovery")):
+            raise CommandError("agent_owns_recovery", "Python Agent owns this interrupted session.")
         if self.monitoring:
             raise CommandError("monitor_already_running", "Playback monitoring is already running.")
         if self.state is WorkerState.INTERRUPTED_WAITING:
@@ -814,6 +873,8 @@ class PlaybackWorker:
 
     def _append_network_failure(self, *, source: str, url: str, resource_type: str,
                                 status: int | None = None, failure: str | None = None) -> None:
+        """追加一条脱敏网络失败记录（去 query），按媒体类型标记 media_related，
+        并截断到 MAX_NETWORK_FAILURES 条。"""
         media_like = resource_type == "media" or url.lower().split("?", 1)[0].endswith(
             (".m3u8", ".mpd", ".m4s", ".ts", ".ism")
         )
@@ -826,6 +887,7 @@ class PlaybackWorker:
         self.debug("network_failure", failure=item)
 
     def _observe_response(self, response: Any) -> None:
+        """response 监听器：仅在监控中记录 HTTP >=400 的失败响应。"""
         if not self.monitoring or response.status < 400:
             return
         request = response.request
@@ -835,6 +897,7 @@ class PlaybackWorker:
         )
 
     def _observe_request_failed(self, request: Any) -> None:
+        """requestfailed 监听器：仅在监控中记录请求失败及其原因字符串。"""
         if not self.monitoring:
             return
         self._append_network_failure(
@@ -843,6 +906,8 @@ class PlaybackWorker:
         )
 
     def _monitor_record(self, snapshot: dict[str, Any] | None, status: str) -> None:
+        """把当前观测（位置/暂停/ready/网络/媒体错误/停滞计数/网络失败）
+        脱敏后写入 RecoveryStore 的 active_monitor，供崩溃后审计。"""
         feature = self.provider.feature_state(snapshot)
         self.recovery_store.record_monitor({
             "session_id": self.session_id, "provider": self.provider.id,
@@ -863,10 +928,13 @@ class PlaybackWorker:
         })
 
     def _has_media_network_failure(self) -> bool:
+        """判断已记录的网络失败中是否存在媒体相关（媒体分片/清单）项。"""
         return any(item.get("media_related") for item in self.network_failures)
 
     @staticmethod
     def recovery_retry_policy() -> dict[str, Any]:
+        """宿主模式的重试策略：无限重试，初始延迟 5/10/20 秒封顶；
+        随 playback_interrupted 事件的 retry_policy 字段下发给 C++。"""
         return {
             "owner": "host",
             "mode": "infinite",
@@ -875,16 +943,26 @@ class PlaybackWorker:
         }
 
     def _escalate(self, classification: str, snapshot: dict[str, Any] | None) -> None:
+        """升级为播放中断：停止监控、进入 interrupted_waiting，生成 incident
+        （含证据与按 owner 区分的重试策略）持久化后发 playback_interrupted。
+
+        agent_managed 时策略为 bounded 3 次（Agent 自主重试），否则宿主无限重试；
+        resume_target 携带 detail_url/playback_url/position_seconds 供恢复使用。
+        """
         self.monitoring = False
         self.next_sample_at = None
         self.state = WorkerState.INTERRUPTED_WAITING
         feature = self.provider.feature_state(snapshot)
+        agent_managed = getattr(self, "recovery_owner", "host") == "agent"
+        retry_policy = ({"owner": "agent", "mode": "bounded", "max_attempts": 3}
+                        if agent_managed else self.recovery_retry_policy())
         interruption = {
+            "incident_id": str(uuid4()), "session_id": self.session_id, "agent_managed": agent_managed,
             "at": recovery_utc_now(), "provider": self.provider.id,
             "viewing_profile": viewing_profile(self.context) if self.context else None,
             "detail_url": self.detail_url, "playback_url": safe_url(self.page.url) if self.page else None,
             "position_seconds": self.provider.time_of(snapshot), "classification": classification,
-            "recovery_status": "pending", "retry_policy": self.recovery_retry_policy(),
+            "recovery_status": "pending", "retry_policy": retry_policy,
             "evidence": {
                 "paused": feature.get("paused") if feature else None,
                 "ready_state": feature.get("ready") if feature else None,
@@ -899,14 +977,18 @@ class PlaybackWorker:
         self.debug("playback_interrupted", classification=classification, interruption=interruption)
         self.event(
             "playback_interrupted", classification=classification,
+            incident_id=interruption["incident_id"], provider=self.provider.id,
+            viewing_profile=interruption["viewing_profile"],
             resume_target={key: interruption[key] for key in ("detail_url", "playback_url", "position_seconds")},
             evidence=interruption["evidence"], attempt_history=self.recovery_history,
             retry_policy=interruption["retry_policy"],
-            required_lifecycle="call monitor/stop, wait using retry_policy, then call monitor/start to resume this target",
+            required_lifecycle=("agent_owned" if agent_managed else
+                                "call monitor/stop, wait using retry_policy, then call monitor/start to resume this target"),
         )
 
     def _emit_observation(self, event_name: str, snapshot: dict[str, Any] | None,
                           status: str) -> None:
+        """一次采样的三件套：写调试日志、持久化监控记录、发心跳/终态事件。"""
         self.debug("monitor_observation", event_name=event_name, status=status,
                    state=self.state.value, snapshot=snapshot, stall_samples=self.stall_samples,
                    network_failures=self.network_failures)
@@ -920,6 +1002,12 @@ class PlaybackWorker:
         )
 
     def monitor_tick(self) -> None:
+        """监控采样的单次 tick：检查页面存活/导航、网络失败、播放器错误、
+        暂停、播完，以及停滞判定（时间窗 + 连续样本双条件）。
+
+        判定异常时经 _escalate 中断监控并 return（不再排下一次采样）；
+        正常时把 next_sample_at 推进一个采样间隔。
+        """
         if not self.monitoring:
             return
         page = self.page
@@ -1032,6 +1120,7 @@ class PlaybackWorker:
         self.next_sample_at = time.monotonic() + self.sample_interval_seconds
 
     def get_browser_state(self, params: dict[str, Any]) -> dict[str, Any]:
+        """返回当前会话快照；session_id 不匹配或未开浏览器时抛 CommandError。"""
         self._require_context()
         requested_session = params.get("session_id")
         if requested_session and requested_session != self.session_id:
@@ -1039,6 +1128,8 @@ class PlaybackWorker:
         return self._browser_data()
 
     def get_playback_state(self, params: dict[str, Any]) -> dict[str, Any]:
+        """返回会话快照 + 目标 URL + 当前页面播放器快照 + Widevine 报告；
+        页面不可用时抛 page_not_available。"""
         self._require_context()
         requested_session = params.get("session_id")
         if requested_session and requested_session != self.session_id:
@@ -1119,6 +1210,8 @@ class PlaybackWorker:
         }
 
     def stop_monitor(self, params: dict[str, Any]) -> dict[str, Any]:
+        """停止监控生命周期：置 cancel_requested 并回 BROWSER_OPEN 态；
+        keep_browser_open=False 时连浏览器一并关闭。返回是否此前确在监控中。"""
         self._require_context()
         requested_session = params.get("session_id")
         if requested_session and requested_session != self.session_id:
@@ -1144,6 +1237,7 @@ class PlaybackWorker:
                 "keep_browser_open": keep_browser_open}
 
     def close_browser(self, params: dict[str, Any]) -> dict[str, Any]:
+        """校验 session_id 后关闭浏览器会话并发出 browser_closed 事件。"""
         self._require_context()
         requested_session = params.get("session_id")
         if requested_session and requested_session != self.session_id:
@@ -1153,6 +1247,8 @@ class PlaybackWorker:
         return {"session_id": session_id, "state": self.state.value, "browser_open": False}
 
     def health(self) -> dict[str, Any]:
+        """返回健康检查信息：协议版本、状态机、Playwright 就绪情况、
+        各 provider 公开字段、可选浏览器与窗口模式。"""
         return {
             "protocol": PROTOCOL_VERSION,
             "state": self.state.value,
@@ -1208,11 +1304,19 @@ class PlaybackWorker:
             )
 
     def dispatch(self, command: dict[str, Any]) -> None:
-        """JSON Lines adapter: process then publish its response on stdout."""
+        """JSON Lines adapter: process then publish its response on stdout.
+
+        stdin 适配器：处理命令并把结果以一行 JSON 写到 stdout 协议通道。
+        """
         self.emit(self.process_command(command))
 
     def submit(self, command: dict[str, Any], timeout_seconds: float) -> dict[str, Any]:
-        """HTTP adapter: queue work and wait without touching Playwright from its request thread."""
+        """HTTP adapter: queue work and wait without touching Playwright from its request thread.
+
+        HTTP 适配器：runtime 未就绪直接返回 worker_not_ready；stop_monitor 预先
+        置取消标记以便打断进行中的启动；命令入队后在回执队列上限时等待，超时
+        返回 operation_timeout。请求线程全程不触碰 Playwright。
+        """
         if not self.runtime_ready.is_set():
             return self._result_payload(
                 command.get("request_id"),
@@ -1233,12 +1337,15 @@ class PlaybackWorker:
             )
 
     def _shutdown_command(self) -> dict[str, Any]:
+        """shutdown 命令实现：置 running=False 令主循环退出，并关闭浏览器。"""
         session_id = self.session_id
         self.running = False
         self._close_browser(reason="shutdown_requested", emit_event=True)
         return {"session_id": session_id, "state": self.state.value}
 
     def _reader(self) -> None:
+        """stdin 读取线程：逐行解析 JSON 命令入队（非法行发 _invalid_json 占位），
+        stop_monitor 预先置取消标记；stdin 关闭时投递 None 哨兵触发停机。"""
         for raw in sys.stdin:
             line = raw.strip()
             if not line:
@@ -1254,6 +1361,11 @@ class PlaybackWorker:
         self.commands.put(None)
 
     def run(self, *, read_stdin: bool = True) -> int:
+        """核心线程主循环：启动 Playwright（失败序列化 startup_error 后返回 1），
+        可选启动 stdin 读取线程，然后按「下一次采样时间 vs 队列超时」驱动——
+        队列为空且到点时执行 monitor_tick，否则处理命令/信封/协议错误。
+        退出时保证关闭浏览器、停止 Playwright 并清理就绪事件。
+        """
         try:
             self.start_runtime()
             self.runtime_ready.set()
@@ -1311,6 +1423,7 @@ class PlaybackWorker:
 
 
 def parse_args() -> argparse.Namespace:
+    """解析命令行；强制要求 --stdio，保持 JSON Lines 运行方式的显式性。"""
     parser = argparse.ArgumentParser(description="Prime Video JSON Lines automation worker")
     parser.add_argument("--stdio", action="store_true", required=True,
                         help="Use stdin/stdout for the JSON Lines protocol.")
@@ -1318,6 +1431,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    """命令行入口：以真实 stdout/stderr 运行 Worker 主循环。"""
     parse_args()
     return PlaybackWorker(sys.stdout, sys.stderr).run()
 

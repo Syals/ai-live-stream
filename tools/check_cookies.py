@@ -21,6 +21,11 @@ AUTH = ("at-main", "session-id", "session-token", "x-main", "sess-at-main")
 
 
 def inspect(db: Path, ro_uri: bool) -> None:
+    """只读统计单个 Cookies 库：总数、primevideo 域 cookie 数及认证 cookie 的加密版本前缀。
+
+    ``ro_uri=True`` 时用 SQLite 只读 URI 打开（针对源 profile，避免任何写风险）；
+    失败仅打印错误并返回，不中断后续 profile 的检查。
+    """
     if not db.exists():
         print(f"  [MISS] {db}")
         return
@@ -47,6 +52,7 @@ def inspect(db: Path, ro_uri: bool) -> None:
 
 
 def main() -> int:
+    """打印 Local State 的 profile 清单，再逐个检查复制 profile 与源 profile 的 cookie 库。"""
     local_state = SRC / "Local State"
     if local_state.exists():
         try:

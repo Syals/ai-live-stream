@@ -32,6 +32,7 @@ PROFILE_COOKIE = "av-profile"
 
 
 def pv_cookies(ctx: BrowserContext) -> dict[str, str]:
+    """取 CDP 视角下所有 primevideo 域 cookie 的 name -> value 映射（Chrome 返回已解密值）。"""
     return {
         (c.get("name") or ""): (c.get("value") or "")
         for c in ctx.cookies()
@@ -40,6 +41,7 @@ def pv_cookies(ctx: BrowserContext) -> dict[str, str]:
 
 
 def fingerprint(jar: dict[str, str]) -> str:
+    """把档案 cookie 概括成长度+前缀的指纹，用于对比切换前后变化且不打印完整值。"""
     key = jar.get(PROFILE_COOKIE)
     if key is None:
         return f"<{PROFILE_COOKIE} absent>"
@@ -47,6 +49,7 @@ def fingerprint(jar: dict[str, str]) -> str:
 
 
 def page_state(page: Page) -> str:
+    """汇总页面标题与可见的 aria-label 按钮，辅助人工确认切换结果。"""
     buttons = page.eval_on_selector_all(
         "button[aria-label],a[aria-label]",
         "els => els.map(e => e.getAttribute('aria-label')).filter(t => t && t.length < 40)",
@@ -55,6 +58,7 @@ def page_state(page: Page) -> str:
 
 
 def main() -> int:
+    """记录档案 cookie 基线，轮询等待人工切换；检测到变化（或超时）后截图并优雅关闭。"""
     parser = argparse.ArgumentParser(description="切换到测试观看档案")
     parser.add_argument("--browser", choices=BROWSER_CHOICES, default="chrome")
     parser.add_argument("--timeout", type=int, default=WATCH_TIMEOUT_S)

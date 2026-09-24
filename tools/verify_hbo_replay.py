@@ -132,6 +132,7 @@ def ensure_playing(ctx, detail_url: str, min_seconds: float,
 
 
 def active_page(ctx) -> Page:
+    """取第一个未关闭的标签页；全关时抛错（后续步骤无法继续）。"""
     for page in ctx.pages:
         if not page.is_closed():
             return page
@@ -158,6 +159,7 @@ def click_testid(ctx, testid: str) -> str:
 
 
 def list_testids(ctx, limit: int = 40) -> list[dict]:
+    """列出页面上可见的 data-testid 控件（去重、限量），便于人工核对当前页面形态。"""
     page = active_page(ctx)
     items = page.evaluate("""() => {
       const out = [];
@@ -188,6 +190,7 @@ def list_testids(ctx, limit: int = 40) -> list[dict]:
 
 
 def main() -> int:
+    """全流程验证：进入播放→中断冻结→恢复推进→restart_button 与拖动两条重播路径。"""
     parser = argparse.ArgumentParser(description="HBO 中断/恢复/重播全流程验证")
     parser.add_argument("url", help="HBO 详情页 https://play.hbomax.com/show/<uuid>")
     parser.add_argument("--browser", default="edge")

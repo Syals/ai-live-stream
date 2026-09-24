@@ -46,6 +46,7 @@ def cdp_ready() -> bool:
 
 
 def wait_for_cdp(timeout_s: int = 45) -> bool:
+    """轮询等手动启动的 Chrome CDP 端口就绪，超时返回 False。"""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if cdp_ready():
@@ -55,6 +56,7 @@ def wait_for_cdp(timeout_s: int = 45) -> bool:
 
 
 def lines_with(text: str, keys: tuple[str, ...], limit: int = 1400) -> list[str]:
+    """按关键词（不区分大小写）从页面文本提取相关行并截断，与 probe_drm_env 同思路。"""
     return [
         line.strip()[:limit]
         for line in text.splitlines()
@@ -63,6 +65,8 @@ def lines_with(text: str, keys: tuple[str, ...], limit: int = 1400) -> list[str]
 
 
 def main() -> int:
+    """手动启动 Chrome（无 Playwright 参数）→ CDP 连接后依次打印命令行、组件状态与 Widevine 探测，
+    结束后终止该进程。"""
     cmd = [
         str(CHROME),
         f"--user-data-dir={PROFILE_DIR}",

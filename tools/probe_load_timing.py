@@ -60,6 +60,10 @@ AWS_STAGES = [
 
 
 def measure(ctx, url: str, stages: list, budget: float, poll_ms: int = 250) -> dict:
+    """对单个 URL 测各阶段首次出现耗时：goto 后按 ``poll_ms`` 轮询各判据，记录各自到达时刻。
+
+    evaluate 抛错（SPA 导航销毁 context）只记录并重试，不当成「阶段未出现」。
+    """
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     started = time.monotonic()
     try:
@@ -103,6 +107,7 @@ def measure(ctx, url: str, stages: list, budget: float, poll_ms: int = 250) -> d
 
 
 def main() -> int:
+    """逐个 URL 测量并打印各阶段耗时汇总表（None = 预算内未出现）。"""
     parser = argparse.ArgumentParser(description="测量页面加载各阶段耗时")
     parser.add_argument("urls", nargs="+", help="要测量的 URL 列表")
     parser.add_argument("--browser", default="edge")

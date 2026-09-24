@@ -66,6 +66,7 @@ HBO_CONTENT_PREFIXES = ("show", "movie", "video/watch", "topical", "mini-series"
 
 
 def _aws_is_target_url(url: str) -> bool:
+    """Prime Video 详情页判据：主机属于 primevideo.com 且路径含 ``/detail/``。"""
     parsed = urlparse(url)
     return _domain_matches((parsed.hostname or "").lower(), AWS_DOMAINS) and "/detail/" in parsed.path
 
@@ -90,6 +91,7 @@ def _hbo_is_target_url(url: str) -> bool:
 
 
 def _netflix_is_target_url(url: str) -> bool:
+    """Netflix 目标页判据：netflix.com 下的 ``/watch/<id>`` 正片页。"""
     parsed = urlparse(url)
     return _domain_matches((parsed.hostname or "").lower(), NETFLIX_DOMAINS) \
         and parsed.path.startswith("/watch/")
@@ -101,6 +103,7 @@ _LOCALE_SEGMENT = re.compile(r"^[a-z]{2}(?:-[a-z0-9]{1,4})?$")
 
 
 def _disneyplus_segments(url: str) -> list[str]:
+    """取 Disney+ 路径段；首段是市场/语言 locale（如 es-419）时跳过它。"""
     parts = [part for part in urlparse(url).path.split("/") if part]
     if parts and _LOCALE_SEGMENT.match(parts[0]):
         return parts[1:]
@@ -147,6 +150,7 @@ def _disneyplus_is_signed_out(state: dict[str, Any]) -> bool:
 
 
 def _aws_is_signed_out(state: dict[str, Any]) -> bool:
+    """未登录判据：复用 pv_page 的按钮文案标记（与 HBO/Netflix 的路径判据不同）。"""
     return signed_out(state)
 
 
@@ -179,22 +183,27 @@ def _no_consent(page: Any) -> None:
 
 
 def _aws_feature_duration(feature: dict[str, Any]) -> float | None:
+    """从 Prime 快照的正片字段取时长（Prime 用 ``dur`` 字段名）。"""
     return feature.get("dur")
 
 
 def _media_feature_duration(feature: dict[str, Any]) -> float | None:
+    """从 media 探针快照的正片字段取时长（media 探针用 ``duration`` 字段名）。"""
     return feature.get("duration")
 
 
 def _aws_player_error(state: dict[str, Any] | None) -> str | None:
+    """Prime 快照里的媒体元素错误（``video.error`` 的 code:message）。"""
     return (state or {}).get("error")
 
 
 def _aws_content_error(state: dict[str, Any] | None) -> str | None:
+    """Prime 快照里的页面级内容错误文案（如 'Vídeo no disponible'）。"""
     return (state or {}).get("playerMessage")
 
 
 def _media_player_error(state: dict[str, Any] | None) -> str | None:
+    """media 探针快照里的媒体错误：带 frame 序号，多 video 时取第一个报错的。"""
     for video in (state or {}).get("videos") or []:
         if video.get("error"):
             return f"frame{video['frame']} {video['error']}"
@@ -202,6 +211,7 @@ def _media_player_error(state: dict[str, Any] | None) -> str | None:
 
 
 def _media_content_error(state: dict[str, Any] | None) -> str | None:
+    """media 探针快照里的页面级错误文案（如 'no disponible' 类提示）。"""
     return (state or {}).get("contentError")
 
 
@@ -213,6 +223,7 @@ def _media_snapshot_unreadable(state: dict[str, Any] | None) -> bool:
 
 
 def _never_unreadable(state: dict[str, Any] | None) -> bool:
+    """AWS 的快照永远不标记为「不可读」（Prime 快照无 frameError 概念）。"""
     return state is None
 
 
@@ -766,6 +777,7 @@ def _disneyplus_feature_video(player: dict[str, Any] | None) -> dict[str, Any] |
     """
     videos = (player or {}).get("videos") or []
     def pixels(video: dict[str, Any]) -> int:
+        """从 '宽x高' 字符串解析像素面积；形状异常时记 0（视为无画面）。"""
         try:
             width_text, height_text = str(video.get("size") or "0x0").split("x", 1)
             return int(width_text) * int(height_text)
@@ -780,6 +792,7 @@ def _disneyplus_feature_video(player: dict[str, Any] | None) -> dict[str, Any] |
 
 
 def _disneyplus_read_state(page: Any) -> dict[str, Any] | None:
+    """Disney+ 快照：media 探针普查 + React fiber 探针，给正片补上内容时间 ``contentT``。"""
     snapshot = read_player(page)
     if snapshot is None:
         return None
@@ -807,10 +820,12 @@ def _disneyplus_time_of(state: dict[str, Any] | None) -> float | None:
 
 
 def _disneyplus_duration_of(feature: dict[str, Any]) -> float | None:
+    """Disney+ 时长：正片是 MSE 流，``duration`` 常为 null，读不到时退回内容时长字段。"""
     return feature.get("duration") or feature.get("contentDuration")
 
 
 def _disneyplus_identify(state: dict[str, Any] | None) -> str:
+    """正片身份打印：额外带 ``contentT``（站点内部内容时间），因为 Disney+ 的两个时间并不相等。"""
     feature = (state or {}).get("_feature")
     if feature is None:
         return "feature=<none>"
@@ -848,6 +863,7 @@ def disneyplus_position(page: Any) -> float | None:
 
 
 def _disneyplus_player_api_seek(page: Any) -> dict[str, Any]:
+    """调站点播放器对象 seek(0)；返回带 baseline_ms 与 hasSeekTo 的结果。"""
     probe = safe_probe(page)
     if probe is None or not probe.get("found"):
         return {"ok": False, "reason": "player_object_not_found", "probe": probe}
@@ -1047,6 +1063,7 @@ def _find_netflix_scrubber(page: Any) -> tuple[dict[str, Any] | None, list[dict[
 
 
 def _feature_paused(page: Any) -> bool | None:
+    """读 media 正片的 paused；读不到正片返回 None。"""
     feature = feature_video(read_player(page))
     return None if feature is None else bool(feature.get("paused"))
 
@@ -1119,6 +1136,7 @@ def _wait_for_netflix_playback(page: Any) -> bool:
 
 
 def _prime_read_state(page: Any) -> dict[str, Any] | None:
+    """Prime 的快照读取直接复用 pv_page.read_state（页面级单文档探针）。"""
     return read_state(page)
 
 

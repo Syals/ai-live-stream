@@ -174,6 +174,7 @@ def _frame_report(frame: Frame, index: int) -> dict[str, Any]:
 
 
 def _page_meta(page: Page) -> tuple[str, str]:
+    """兜底取页面 (url, title)；frame 报告全不可用时用。"""
     try:
         return page.url, page.title()
     except PlaywrightError:
@@ -237,6 +238,7 @@ def feature_video(player: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def feature_time(player: dict[str, Any] | None) -> float | None:
+    """从快照取正片当前播放位置（秒）；无正片时返回 None。"""
     feature = feature_video(player)
     return feature.get("t") if feature else None
 

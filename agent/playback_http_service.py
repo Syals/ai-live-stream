@@ -25,6 +25,8 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from playback_worker import PlaybackWorker
+from recovery_agent import RecoveryAgent
+from recovery_model import ModelClient, ModelConfig, ModelError
 
 API_PROTOCOL_VERSION = "prime-video-api/v1"
 DEFAULT_HOST = "127.0.0.1"
@@ -36,17 +38,26 @@ CALLBACK_RETRY_DELAYS = (0.25, 0.5)
 
 
 def utc_now() -> str:
+    """返回当前 UTC 时间的 ISO 8601 字符串，用于 HTTP 响应的时间戳字段。"""
     return datetime.now(timezone.utc).isoformat()
 
 
 class CallbackConfigurationError(ValueError):
-    """Raised when a C++ callback endpoint is not a local HTTP URL."""
+    """Raised when a C++ callback endpoint is not a local HTTP URL.
+
+    C++ 回调地址不是仅本机 HTTP URL 时抛出（映射为 HTTP 400 invalid_callback_url）。
+    """
 
 
 class EventCallbackDispatcher:
-    """Posts events off the Automation Core thread, preserving event order per callback."""
+    """Posts events off the Automation Core thread, preserving event order per callback.
+
+    事件回调分发器：把事件投递从 Playwright 唯一线程剥离到独立守护线程，
+    并按单个回调 URL 保证事件顺序（单线程队列消费），避免网络慢拖垮自动化。
+    """
 
     def __init__(self, stderr: Any) -> None:
+        """启动后台投递线程；stderr 用于投递最终失败时的脱敏日志输出。"""
         self._stderr = stderr
         self._callback_url: str | None = None
         self._latest_event_id = 0
@@ -59,6 +70,10 @@ class EventCallbackDispatcher:
 
     @staticmethod
     def validate_callback_url(callback_url: Any) -> str:
+        """校验回调地址必须是 <=2048 字符、无凭据、端口合法的 http://127.0.0.1 URL。
+
+        非法时抛 CallbackConfigurationError；合法则原样返回该字符串。
+        """
         if not isinstance(callback_url, str) or not callback_url or len(callback_url) > MAX_CALLBACK_URL_LENGTH:
             raise CallbackConfigurationError("callback_url must be a non-empty HTTP URL no longer than 2048 characters.")
         parsed = urlsplit(callback_url)
@@ -77,6 +92,7 @@ class EventCallbackDispatcher:
         return callback_url
 
     def configure(self, callback_url: Any) -> str | None:
+        """校验并设置当前回调 URL，返回先前值（供失败时回滚）。"""
         validated_url = self.validate_callback_url(callback_url)
         with self._lock:
             previous_url = self._callback_url
@@ -84,13 +100,19 @@ class EventCallbackDispatcher:
             return previous_url
 
     def restore(self, callback_url: str | None) -> None:
+        """不加校验地把回调 URL 恢复为给定值（通常为 configure 之前的旧值或 None）。"""
         with self._lock:
             self._callback_url = callback_url
 
     def clear(self) -> None:
+        """清除回调 URL，之后 publish 的事件不再向 C++ 投递。"""
         self.restore(None)
 
     def publish(self, event: dict[str, Any]) -> None:
+        """给事件补上协议版本与自增 event_id 后入队投递；无回调 URL 时仅丢弃。
+
+        event_id 自增与读取 URL 在同一把锁内完成，保证编号与目标一致且有序。
+        """
         with self._lock:
             self._latest_event_id += 1
             callback_url = self._callback_url
@@ -103,10 +125,12 @@ class EventCallbackDispatcher:
             self._deliveries.put((callback_url, payload))
 
     def close(self) -> None:
+        """投递哨兵 None 结束消费线程，最多等待 10 秒让它排空队列。"""
         self._deliveries.put(None)
         self._thread.join(timeout=10)
 
     def _run(self) -> None:
+        """后台投递线程主循环：逐条取出 (url, payload) 顺序投递，None 表示退出。"""
         while True:
             delivery = self._deliveries.get()
             try:
@@ -118,6 +142,10 @@ class EventCallbackDispatcher:
                 self._deliveries.task_done()
 
     def _deliver(self, callback_url: str, payload: dict[str, Any]) -> None:
+        """向 127.0.0.1 回调端点 POST JSON，2 秒超时，按固定退避重试 2 次。
+
+        全部重试耗尽后只写 stderr 日志并放弃（事件不重放，属已知限制）。
+        """
         parsed = urlsplit(callback_url)
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         path = parsed.path or "/"
@@ -150,9 +178,21 @@ class EventCallbackDispatcher:
 class PlaybackApiApplication:
     """HTTP transport 与唯一 Playwright 线程之间的安全边界。"""
 
-    def __init__(self, stderr: Any) -> None:
+    def __init__(self, stderr: Any, agent_model: ModelClient | None = None,
+                 *, agent_allow_from_start: bool = False) -> None:
+        """组装回调分发器、Worker 与可选 Agent，并准备核心线程（不启动）。
+
+        agent_model 非 None 时创建 RecoveryAgent 并把 recovery_owner 切为 ``agent``，
+        使中断恢复由 Agent 而非 C++ 宿主接管。
+        """
         self.callbacks = EventCallbackDispatcher(stderr)
-        self.core = PlaybackWorker(None, stderr, on_event=self.callbacks.publish)
+        self.core = PlaybackWorker(None, stderr, on_event=self._on_event)
+        self.agent = (RecoveryAgent(agent_model, self._agent_command, self.core.recovery_store,
+                                    allow_from_start=agent_allow_from_start,
+                                    on_status=self.callbacks.publish)
+                      if agent_model is not None else None)
+        if self.agent is not None:
+            self.core.recovery_owner = "agent"
         self.core_thread = threading.Thread(
             target=self.core.run,
             kwargs={"read_stdin": False},
@@ -162,14 +202,41 @@ class PlaybackApiApplication:
         self.server: ThreadingHTTPServer | None = None
         self._session_lock = threading.Lock()
 
+    def _on_event(self, event: dict[str, Any]) -> None:
+        """Worker 事件回调：转发给 HTTP 回调分发器，并喂给 Agent（如启用）。"""
+        self.callbacks.publish(event)
+        if self.agent is not None:
+            self.agent.publish(event)
+
+    def _agent_command(self, method: str, params: dict[str, Any], timeout: float) -> dict[str, Any]:
+        """Agent 专用的命令入口：注入 ``_agent_recovery`` 标记以绕过 host 侧恢复锁。"""
+        return self.command(method, {**params, "_agent_recovery": True}, timeout)
+
     def start_core(self) -> None:
+        """启动 Playwright 核心线程并等待就绪（15 秒），失败则抛 RuntimeError。
+
+        Agent 模式下若上次中断由 Agent 管理且未完结，但进程重启导致浏览器已丢，
+        则把该 incident 标为 needs_human，再启动 Agent。profile/incident 隔离由
+        RecoveryStore 的 provider/viewing_profile 匹配保证，这里只处理进程级遗留。
+        """
         self.core_thread.start()
         if not self.core.runtime_ready.wait(timeout=15):
             raise RuntimeError("Playwright runtime did not become ready within 15 seconds")
         if self.core.startup_error:
             raise RuntimeError(f"Playwright startup failed: {self.core.startup_error}")
+        if self.agent is not None:
+            previous = self.core.recovery_store.load().get("last_interruption") or {}
+            if (previous.get("agent_managed") and previous.get("incident_id")
+                    and previous.get("agent_status") not in ("recovered", "needs_human")):
+                self.core.recovery_store.agent_update(previous["incident_id"], "needs_human",
+                                                      {"error": "process_restart_no_browser"})
+            self.agent.start()
 
     def command(self, method: str, params: dict[str, Any], timeout_seconds: float) -> dict[str, Any]:
+        """向核心线程同步提交一条命令并等待结果，响应附加协议版本字段。
+
+        这是 HTTP handler 线程进入 Playwright 线程的唯一通道（队列 + 回执）。
+        """
         response = self.core.submit(
             {
                 "request_id": str(uuid4()),
@@ -181,6 +248,11 @@ class PlaybackApiApplication:
         return {**response, "protocol": API_PROTOCOL_VERSION}
 
     def open_session(self, params: dict[str, Any]) -> dict[str, Any]:
+        """打开浏览器会话：先配置回调 URL，开窗失败时回滚到旧回调 URL。
+
+        回调 URL 不下发给核心命令；整个流程受会话锁保护，避免并发开/关窗交错。
+        CallbackConfigurationError 会向上抛给 handler 转 400。
+        """
         with self._session_lock:
             previous_callback_url = self.callbacks.configure(params.get("callback_url"))
             response = self.command(
@@ -193,7 +265,10 @@ class PlaybackApiApplication:
             return response
 
     def close_session(self, session_id: str) -> dict[str, Any]:
+        """关闭会话：先取消该会话的 Agent 恢复任务，关窗成功后清除回调 URL。"""
         with self._session_lock:
+            if self.agent is not None:
+                self.agent.cancel_session(session_id)
             response = self.command("close_browser", {"session_id": session_id}, timeout_seconds=15)
             if response.get("ok"):
                 self.callbacks.clear()
@@ -206,6 +281,13 @@ class PlaybackApiApplication:
         threading.Thread(target=self.server.shutdown, name="http-api-shutdown", daemon=True).start()
 
     def close(self) -> None:
+        """有序关闭：取消 Agent、请求核心停机、join 线程并关闭回调分发器。
+
+        仅在 runtime 已就绪且核心仍在运行时发送 shutdown 命令，避免重复停机。
+        """
+        if self.agent is not None:
+            self.core.cancel_requested.set()
+            self.agent.close()
         if self.core.runtime_ready.is_set() and self.core.running:
             self.command("shutdown", {}, timeout_seconds=15)
         self.core_thread.join(timeout=15)
@@ -218,9 +300,14 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
     sys_version = ""
 
     def log_message(self, format: str, *args: Any) -> None:
+        """把 BaseHTTPRequestHandler 的默认访问日志统一重定向到 stderr 并加前缀。"""
         sys.stderr.write(f"[playback_http] {format % args}\n")
 
     def do_GET(self) -> None:
+        """路由 GET：/v1/health、/v1/debug、/v1/sessions/{id}、/v1/sessions/{id}/playback。
+
+        各路由按复杂度分配不同的核心超时预算；未匹配路径返回 404。
+        """
         parsed = urlsplit(self.path)
         segments = [part for part in PurePosixPath(parsed.path).parts if part != "/"]
         if segments == ["v1", "health"]:
@@ -246,6 +333,12 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
         self._send_error(HTTPStatus.NOT_FOUND, "not_found", "Unknown API path.")
 
     def do_POST(self) -> None:
+        """路由 POST：/v1/debug、/v1/sessions（开会话）、monitor/start|stop、
+        seek-to-start、/v1/shutdown。
+
+        monitor/start 在 Agent 忙碌时返回 409 agent_owns_recovery；Agent 模式下
+        monitor/stop 会先取消该会话的 Agent 任务再停监控。
+        """
         parsed = urlsplit(self.path)
         segments = [part for part in PurePosixPath(parsed.path).parts if part != "/"]
         body = self._read_json_body()
@@ -263,6 +356,10 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
         if len(segments) == 5 and segments[:2] == ["v1", "sessions"]:
             session_id = segments[2]
             if segments[3:] == ["monitor", "start"]:
+                if self.application.agent is not None and self.application.agent.busy:
+                    self._send_error(HTTPStatus.CONFLICT, "agent_owns_recovery",
+                                     "Python Agent owns this interrupted session; wait or stop the monitor explicitly.")
+                    return
                 self._send_core_response(
                     self.application.command(
                         "start_playback_monitor", {**body, "session_id": session_id}, timeout_seconds=75
@@ -270,6 +367,8 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
                 )
                 return
             if segments[3:] == ["monitor", "stop"]:
+                if self.application.agent is not None:
+                    self.application.agent.cancel_session(session_id)
                 self._send_core_response(
                     self.application.command(
                         "stop_monitor", {**body, "session_id": session_id}, timeout_seconds=10
@@ -292,6 +391,7 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
         self._send_error(HTTPStatus.NOT_FOUND, "not_found", "Unknown API path.")
 
     def do_DELETE(self) -> None:
+        """路由 DELETE /v1/sessions/{id}：关闭对应浏览器会话。"""
         parsed = urlsplit(self.path)
         segments = [part for part in PurePosixPath(parsed.path).parts if part != "/"]
         if len(segments) == 3 and segments[:2] == ["v1", "sessions"]:
@@ -300,6 +400,10 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
         self._send_error(HTTPStatus.NOT_FOUND, "not_found", "Unknown API path.")
 
     def _read_json_body(self) -> dict[str, Any] | None:
+        """读取并校验请求体：Content-Length 数字且 <=64KB，body 必须是 JSON object。
+
+        各类校验失败直接写出对应 4xx 错误并返回 None；正常返回解析后的 dict。
+        """
         raw_length = self.headers.get("Content-Length", "0")
         try:
             content_length = int(raw_length)
@@ -320,9 +424,11 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
         return payload
 
     def _send_core_response(self, response: dict[str, Any]) -> None:
+        """按核心结果的 ok 字段映射 200/422 并原样透传响应体。"""
         self._send_json(HTTPStatus.OK if response.get("ok") else HTTPStatus.UNPROCESSABLE_ENTITY, response)
 
     def _send_error(self, status: HTTPStatus, code: str, message: str) -> None:
+        """构造传输层错误响应（request_id 为 None），结构对齐 Worker 的 result 格式。"""
         self._send_json(
             status,
             {
@@ -336,6 +442,7 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
         )
 
     def _send_json(self, status: HTTPStatus, payload: dict[str, Any]) -> None:
+        """以紧凑 UTF-8 JSON 写出响应，附 Content-Length 与 no-store 缓存头。"""
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -346,19 +453,42 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
 
 
 class LocalOnlyHttpServer(ThreadingHTTPServer):
+    """仅绑定本机地址的线程化 HTTP 服务器；允许快速重启时复用端口。"""
+
     allow_reuse_address = True
 
 
 def parse_args() -> argparse.Namespace:
+    """解析命令行参数；--agent-provider/--agent-model 必须成对出现，
+    --agent-allow-from-start 依赖前者，违反时以退出码 2 报错。"""
     parser = argparse.ArgumentParser(description="Local playback HTTP API (Prime Video / HBO Max / Netflix)")
     parser.add_argument("--host", default=DEFAULT_HOST, choices=[DEFAULT_HOST])
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    return parser.parse_args()
+    parser.add_argument("--agent-provider", choices=("openai", "anthropic", "google"))
+    parser.add_argument("--agent-model", help="Explicit official API model ID (requires --agent-provider)")
+    parser.add_argument("--agent-allow-from-start", action="store_true")
+    args = parser.parse_args()
+    if bool(args.agent_provider) != bool(args.agent_model):
+        parser.error("--agent-provider and --agent-model must be supplied together")
+    if args.agent_allow_from_start and not args.agent_provider:
+        parser.error("--agent-allow-from-start requires --agent-provider")
+    return args
 
 
 def main() -> int:
+    """入口：按环境变量构造可选的模型客户端，启动核心并监听 HTTP。
+
+    Agent 配置非法返回 2；KeyboardInterrupt 视为正常退出；finally 中保证收尾。
+    """
     args = parse_args()
-    application = PlaybackApiApplication(sys.stderr)
+    try:
+        model = (ModelClient(ModelConfig.from_env(args.agent_provider, args.agent_model))
+                 if args.agent_provider else None)
+    except ModelError as exc:
+        sys.stderr.write(f"[playback_http] agent configuration: {exc}\n")
+        return 2
+    application = PlaybackApiApplication(sys.stderr, model,
+                                         agent_allow_from_start=args.agent_allow_from_start)
     try:
         application.start_core()
         handler = type("BoundPlaybackApiHandler", (PlaybackApiHandler,), {"application": application})

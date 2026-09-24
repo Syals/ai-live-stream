@@ -35,6 +35,7 @@ WANTED_COMPONENT_ROWS = ("Widevine", "Media Foundation", "OpenH264")
 
 
 def pick(text: str, keys: tuple[str, ...], limit: int = 200) -> list[str]:
+    """从页面文本里按关键词（不区分大小写）捞出相关行并截断到 ``limit`` 字符。"""
     return [
         line.strip()[:limit]
         for line in text.splitlines()
@@ -43,6 +44,7 @@ def pick(text: str, keys: tuple[str, ...], limit: int = 200) -> list[str]:
 
 
 def main() -> int:
+    """依次访问 chrome://version、chrome://components 与 primevideo.com，打印三处 Widevine 证据。"""
     with sync_playwright() as p:
         ctx = launch(p)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()

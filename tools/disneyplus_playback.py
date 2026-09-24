@@ -69,6 +69,7 @@ F11_RESTORE_HEIGHT_TOLERANCE = 40
 
 
 def parse_args() -> argparse.Namespace:
+    """解析入口 URL、浏览器、监控间隔与 F11/监控时长等参数。"""
     parser = argparse.ArgumentParser(description="Disney+ 播放控制与监控（人工模式）")
     parser.add_argument("url", nargs="?", default=None, help="入口 URL；省略则打开 provider 首页")
     parser.add_argument("--browser", choices=BROWSER_CHOICES, default="edge")
@@ -153,6 +154,7 @@ def press_space(page: Page, settle_ms: int = 1_500) -> None:
 
 def wait_paused(page: Page, provider: Provider, wanted: bool,
                 timeout_seconds: float = 8.0) -> dict | None:
+    """等到正片 paused 达到期望值；超时则返回最后一次快照（调用方需自行核对 paused）。"""
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         player = read_player(page, provider)
@@ -189,6 +191,7 @@ def pause_via_space(page: Page, provider: Provider) -> tuple[bool, float | None,
 
 
 def failed_commands(provider: Provider, player: dict | None) -> list[str]:
+    """取 provider 判定的播放器错误；无错误返回空列表。"""
     error = provider.player_error(player)
     return [] if error is None else [error]
 
@@ -366,6 +369,10 @@ def monitor(page: Page, provider: Provider, interval: float, stop: dict,
 
 
 def main() -> int:
+    """主流程：预检 profile→HITL 等人工播放→确认推进→三项控制验证→可选 F11→监控循环。
+
+    finally 里打印 RESULT-JSON 并优雅关闭浏览器（cookie 落盘）；SIGINT 只置标记不硬中断。
+    """
     args = parse_args()
     provider = get_provider(PROVIDER_ID)
     entry = args.url or provider.home_url
@@ -386,6 +393,7 @@ def main() -> int:
     stop = {"stop": False}
 
     def request_stop(_signum: int, _object: object) -> None:
+        """SIGINT 处理器：只置停止标记，让主循环自己退出以便 finally 落盘 cookie。"""
         stop["stop"] = True
 
     previous_handler = signal.getsignal(signal.SIGINT)

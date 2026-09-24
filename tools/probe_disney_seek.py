@@ -229,6 +229,7 @@ STRATEGIES: list[tuple[str, Callable[[Page, Provider], dict[str, Any]]]] = [
 
 
 def main() -> int:
+    """依次跑 A/B/C 三条「回到开头」策略，每条先复位位置再测，汇总各自是否落进开头门槛。"""
     parser = argparse.ArgumentParser(description="Disney+ 回到开头的可行路径实测")
     parser.add_argument("url", nargs="?", default=None)
     parser.add_argument("--browser", choices=BROWSER_CHOICES, default="edge")

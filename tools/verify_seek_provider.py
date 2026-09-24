@@ -40,6 +40,7 @@ PLAY_SECONDS = 90.0
 
 
 def wait_detail(page: Page, timeout_ms: int = 90_000) -> bool:
+    """轮询等详情页 ``play_button`` 出现；evaluate 抛错（SPA 导航）当作未就绪继续等。"""
     deadline = time.monotonic() + timeout_ms / 1000
     while time.monotonic() < deadline:
         try:
@@ -76,6 +77,7 @@ def wait_feature(ctx, min_seconds: float = 300.0, timeout_s: float = 120.0):
 
 
 def main() -> int:
+    """先播一段产生进度，再分别验证详情页（restart_button）与播放页（拖动）两条 seek 机制。"""
     parser = argparse.ArgumentParser(description="验证 provider.seek_to_start 两条机制")
     parser.add_argument("url", nargs="?", default=DEFAULT_DETAIL)
     parser.add_argument("--browser", default="edge")

@@ -83,6 +83,7 @@ def wait_detail_ready(page: Page, timeout_ms: int = DETAIL_READY_TIMEOUT_MS) -> 
 
 
 def hero(page: Page) -> dict:
+    """取详情页 hero 区 play/restart/进度条控件的位置与文案快照。"""
     return page.evaluate(HERO_JS)
 
 
@@ -149,6 +150,7 @@ def mode_of(labels: list[str]) -> str:
 
 
 def report(note: str, data: dict) -> None:
+    """打印一次 hero 快照：play/restart/进度条数量、状态文案与几何信息。"""
     play = data.get("play") or []
     restart = data.get("restart") or []
     print(f"[{note}] url={data.get('url', '')[:88]}")
@@ -166,6 +168,7 @@ def report(note: str, data: dict) -> None:
 
 
 def main() -> int:
+    """播放前后各取一次详情页控件对比 restart_button 有无；若出现则点击并验证落点与继续推进。"""
     parser = argparse.ArgumentParser(description="HBO restart_button 出现条件与落点实测")
     parser.add_argument("url", help="HBO 详情页 https://play.hbomax.com/show/<uuid>")
     parser.add_argument("--browser", default="edge")

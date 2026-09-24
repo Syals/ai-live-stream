@@ -99,10 +99,12 @@ def safe_evaluate(page: Page, script: str, arg: Any = None) -> Any:
 
 
 def at_start(position: float | None) -> bool:
+    """位置读数是否达到「已回到开头」判据（<= AT_START_SECONDS 秒）。"""
     return position is not None and position <= AT_START_SECONDS
 
 
 def _viewport(page: Page) -> tuple[float, float]:
+    """取视口尺寸；no_viewport 模式下退回 window.innerWidth/Height（再退 1600x900）。"""
     size = page.viewport_size
     if size:
         return size["width"], size["height"]

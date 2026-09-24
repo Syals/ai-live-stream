@@ -161,6 +161,7 @@ def prepare(page: Page) -> bool:
 
 
 def report(name: str, before: dict[str, Any], after: dict[str, Any], extra: dict[str, Any]) -> bool:
+    """对比策略前后采样，打印落点/暂停/手柄值变化，返回该策略是否成功落进开头。"""
     same_player = before["duration"] == after["duration"] and before["duration"] is not None
     landed = after["t"] is not None and after["t"] <= AT_START_SECONDS
     ok = bool(landed and same_player and not after["paused"])
@@ -229,6 +230,7 @@ STRATEGIES: list[tuple[str, Callable[[Page, dict[str, Any]], dict[str, Any]]]] =
 
 
 def main() -> int:
+    """依次跑 A/B/C 三条「回到开头」策略，每条先复位播放与位置，再对比落点是否进 AT_START 门槛。"""
     parser = argparse.ArgumentParser(description="Netflix 回到开头的可行路径实测")
     parser.add_argument("--browser", default="edge")
     parser.add_argument("--url", default=BROWSE_URL, help="入口页；传 /watch/<id> 可直接自动播放")

@@ -30,6 +30,7 @@ DB = TEST_DIR / "Default/Network/Cookies"
 
 
 def census(tag: str) -> tuple[int, int]:
+    """只读统计测试复制库里 total/v20/v10/primevideo cookie 数，返回 (total, v20) 供前后对比。"""
     try:
         con = sqlite3.connect(f"file:{DB.as_posix()}?mode=ro", uri=True)
         total = con.execute("SELECT COUNT(*) FROM cookies").fetchone()[0]
@@ -53,6 +54,7 @@ def census(tag: str) -> tuple[int, int]:
 
 
 def main() -> int:
+    """启动前后各统计一次 v20 cookie 数，并用浏览器实际打开站点，据此判定复制能否带走登录态。"""
     if not DB.exists():
         print(f"[ERROR] test copy missing: {TEST_DIR}")
         return 2

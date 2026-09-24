@@ -98,6 +98,7 @@ PROBE_JS = """() => {
 
 
 def shot(page: Page, name: str) -> None:
+    """截屏存入 shots/（文件名带时间戳）；失败只打 WARN，不中断调用方。"""
     try:
         SHOTS_DIR.mkdir(exist_ok=True)
         path = SHOTS_DIR / f"{int(time.time())}_{name}.png"
@@ -203,6 +204,7 @@ def feature_state(state: dict | None) -> dict | None:
 
 
 def feature_time(state: dict | None) -> float | None:
+    """从快照取正片当前播放位置（秒）；无正片时返回 None。"""
     fp = feature_state(state)
     return fp["t"] if fp else None
 
@@ -218,6 +220,7 @@ def wait_for_playback(page: Page, attempts: int = 8) -> bool:
 
 
 def signed_out(state: dict) -> bool:
+    """未登录判据：URL 含 signin，或标题/按钮文案里出现任一登录标记（中/英/西语）。"""
     if "signin" in state["url"]:
         return True
     haystack = " ".join([state["title"], *state["buttons"]])

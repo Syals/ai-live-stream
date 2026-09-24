@@ -45,6 +45,7 @@ def login_done(page: Page) -> bool:
 
 
 def main() -> int:
+    """打开登录入口并轮询等待人工完成登录，落盘后按是否仍显示登出标记返回退出码。"""
     parser = argparse.ArgumentParser(description="在自动化 profile 内一次性登录")
     parser.add_argument("--browser", choices=BROWSER_CHOICES, default="chrome")
     args = parser.parse_args()

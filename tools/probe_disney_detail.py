@@ -77,6 +77,7 @@ INSPECT_JS = r"""
 
 
 def main() -> int:
+    """只读普查 Disney+ 页面：可见控件、正片身份、进度条形态与站点内部播放器 API 是否可用。"""
     parser = argparse.ArgumentParser(description="Disney+ 页面形态只读普查")
     parser.add_argument("url", nargs="?", default=None, help="详情页/播放页；省略则开站点首页")
     parser.add_argument("--browser", default="edge")

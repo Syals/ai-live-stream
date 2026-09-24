@@ -23,6 +23,7 @@ EVENTS: list[dict] = []
 
 class CallbackHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
+        """接收 Worker 回调事件：记录并摘要打印，回 204 表示已收到。"""
         try:
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
             event = json.loads(body)
@@ -44,10 +45,12 @@ class CallbackHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def log_message(self, format: str, *args: object) -> None:
+        """静默默认访问日志，避免淹没事件输出。"""
         pass
 
 
 def call(port: int, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+    """对本地 Worker HTTP API 发一次 JSON 请求，返回 (状态码, 响应 JSON)。"""
     data = None if body is None else json.dumps(body).encode()
     connection = HTTPConnection("127.0.0.1", port, timeout=90)
     try:
@@ -70,6 +73,7 @@ def read_playing(state: dict) -> dict | None:
 
 
 def main() -> int:
+    """开回调服务→建会话→等人工点播放→启动监控→停监控并优雅关闭，最后汇总收到的事件。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=43180)
     parser.add_argument("--provider", default="hbo")

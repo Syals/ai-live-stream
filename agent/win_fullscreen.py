@@ -28,6 +28,7 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 
 class MOUSEINPUT(ctypes.Structure):
+    """Win32 INPUT 联合体的鼠标事件分支（本模块只用键盘分支，保留以完整定义 INPUT）。"""
     _fields_ = [
         ("dx", wintypes.LONG),
         ("dy", wintypes.LONG),
@@ -39,6 +40,7 @@ class MOUSEINPUT(ctypes.Structure):
 
 
 class KEYBDINPUT(ctypes.Structure):
+    """Win32 键盘事件：wVk 为虚拟键码，dwFlags 置 KEYEVENTF_KEYUP 表示释放。"""
     _fields_ = [
         ("wVk", wintypes.WORD),
         ("wScan", wintypes.WORD),
@@ -49,6 +51,7 @@ class KEYBDINPUT(ctypes.Structure):
 
 
 class HARDWAREINPUT(ctypes.Structure):
+    """Win32 INPUT 联合体的硬件事件分支（占位，保持 INPUT 布局与 SDK 一致）。"""
     _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD), ("wParamH", wintypes.WORD)]
 
 
@@ -62,6 +65,7 @@ class INPUT(ctypes.Structure):
 
 
 class MONITORINFOEXW(ctypes.Structure):
+    """显示器信息：含设备名、边界矩形、工作区矩形与主屏标志。"""
     _fields_ = [
         ("cbSize", wintypes.DWORD),
         ("rcMonitor", wintypes.RECT),
@@ -135,6 +139,7 @@ class WindowSnapshot:
     foreground: bool
 
     def to_dict(self) -> dict:
+        """转成可 JSON 序列化的快照 dict。"""
         return asdict(self)
 
 
@@ -146,10 +151,12 @@ class MonitorSnapshot:
     is_primary: bool
 
     def to_dict(self) -> dict:
+        """转成可 JSON 序列化的显示器快照 dict。"""
         return asdict(self)
 
 
 def _hwnd_value(hwnd: int | wintypes.HWND | None) -> int:
+    """把句柄统一转成 int（None 记为 0）；非法值抛 RuntimeError。"""
     if hwnd is None:
         return 0
     try:
@@ -159,6 +166,7 @@ def _hwnd_value(hwnd: int | wintypes.HWND | None) -> int:
 
 
 def _window_text(hwnd: int) -> str:
+    """读窗口标题；无标题（长度 0）时返回空串。"""
     size = user32.GetWindowTextLengthW(hwnd) + 1
     if size <= 1:
         return ""
@@ -168,6 +176,7 @@ def _window_text(hwnd: int) -> str:
 
 
 def _window_class(hwnd: int) -> str:
+    """读窗口类名；Chrome/Edge 顶层窗口类均为 'Chrome_WidgetWin_1'。"""
     buf = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(hwnd, buf, len(buf))
     return buf.value
@@ -191,6 +200,7 @@ def _process_executable(hwnd: int) -> str:
 
 
 def snapshot(hwnd: int) -> WindowSnapshot:
+    """取窗口快照：句柄、标题、矩形与是否前台；GetWindowRect 失败抛 WinError。"""
     rect = wintypes.RECT()
     if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -203,10 +213,12 @@ def snapshot(hwnd: int) -> WindowSnapshot:
 
 
 def _rect_tuple(rect: wintypes.RECT) -> tuple[int, int, int, int]:
+    """把 Win32 RECT 转成 (left, top, right, bottom) 四元组。"""
     return (rect.left, rect.top, rect.right, rect.bottom)
 
 
 def _monitor_snapshot(monitor: wintypes.HMONITOR) -> MonitorSnapshot:
+    """读取单个显示器信息并转成 MonitorSnapshot；失败抛 WinError。"""
     info = MONITORINFOEXW(cbSize=ctypes.sizeof(MONITORINFOEXW))
     if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -233,6 +245,7 @@ def enumerate_monitors() -> list[MonitorSnapshot]:
     @MONITORENUMPROC
     def collect(monitor: wintypes.HMONITOR, _hdc: wintypes.HDC,
                 _rect: object, _lparam: int) -> bool:
+        """EnumDisplayMonitors 回调：收集每个显示器后返回 True 继续枚举。"""
         monitors.append(_monitor_snapshot(monitor))
         return True
 
@@ -329,6 +342,7 @@ def chrome_windows(expected_title: str) -> list[WindowSnapshot]:
 
     @WNDENUMPROC
     def collect(hwnd: int, _lparam: int) -> bool:
+        """EnumWindows 回调：只收集可见的 Chrome/Edge 顶层窗口；返回 True 继续枚举。"""
         if not user32.IsWindowVisible(hwnd) or _window_class(hwnd) != "Chrome_WidgetWin_1":
             return True
         # VS Code、Lark 等也使用 Chrome_WidgetWin_1。标题里恰好出现 Netflix 时，
@@ -345,6 +359,7 @@ def chrome_windows(expected_title: str) -> list[WindowSnapshot]:
 
 
 def _thread_id_for_window(hwnd: int) -> int:
+    """取创建该窗口的线程 ID（AttachThreadInput 需要）。"""
     process_id = wintypes.DWORD()
     return _hwnd_value(user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id)))
 

@@ -32,6 +32,7 @@ BROWSER_CHOICES = tuple(BROWSERS)
 
 
 def profile_dir(browser: str = "chrome") -> Path:
+    """返回指定浏览器渠道的独立 profile 目录（Chrome 与 Edge 不共用）。"""
     return BROWSERS[browser][1]
 
 ARGS = [
@@ -107,6 +108,7 @@ def viewing_profile(ctx: BrowserContext) -> str:
 
 
 def drm_components(browser: str = "chrome") -> dict[str, str]:
+    """检查 profile 目录下 Widevine CDM 组件目录是否存在（present/MISSING）。"""
     root = profile_dir(browser)
     return {
         name: ("present" if (root / name).exists() else "MISSING")

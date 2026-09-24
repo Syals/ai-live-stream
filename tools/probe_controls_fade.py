@@ -52,6 +52,7 @@ REVEAL_TIMEOUT_SECONDS = 5.0
 
 
 def sample(page: Page, provider: Any) -> dict[str, Any]:
+    """一次只读采样：取 provider 状态里的正片位置/暂停/就绪等关键字段。"""
     state = provider.read_state(page)
     feature = (state or {}).get("_feature") or {}
     return {"contentT": feature.get("contentT"), "t": feature.get("t"),
@@ -139,6 +140,7 @@ def observe(page: Page, provider: Any, label: str, *, paused: bool) -> dict[str,
 
 
 def main() -> int:
+    """打开播放页，分别在暂停态与播放态做「唤出控件→纯轮询测消退」两个对照点。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--provider", default="disneyplus")
     parser.add_argument("--url", default=None, help="省略则用 provider 首页，人工选片")

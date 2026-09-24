@@ -79,6 +79,7 @@ STALL_LIMIT = 3
 
 
 def parse_args() -> argparse.Namespace:
+    """解析入口/详情页 URL、浏览器、监控间隔与监控时长等参数。"""
     parser = argparse.ArgumentParser(description="HBO Max 播放控制与监控（人工选剧）")
     parser.add_argument("url", nargs="?", default=DEFAULT_URL, help="HBO Max 入口或详情页 URL")
     parser.add_argument("--browser", choices=BROWSER_CHOICES, default="edge")
@@ -133,6 +134,7 @@ def page_duration(page: Page) -> float | None:
 
 
 def off_site(url: str) -> bool:
+    """URL 是否已离开 HBO 相关域（用于监控中发现跳站/登出页）。"""
     return not any(host in url for host in HOME_HOSTS)
 
 
@@ -190,6 +192,7 @@ def wait_paused(page: Page, wanted: bool, timeout_seconds: float = 8.0) -> dict 
 
 
 def failed_commands(player: dict | None) -> list[str]:
+    """收集各 frame 视频 reported 的错误信息；无错误返回空列表。"""
     videos = (player or {}).get("videos") or []
     return [f"frame{video['frame']} {video['error']}" for video in videos if video.get("error")]
 
@@ -342,6 +345,7 @@ def monitor(page: Page, interval: float, stop: dict, limit_seconds: int = 0) -> 
 
 
 def main() -> int:
+    """主流程：预检 profile→HITL 等人工播放→确认推进→暂停/恢复/拖动三项验证→监控循环。"""
     args = parse_args()
     target_profile = profile_dir(args.browser)
     print(f"[INFO] browser: {args.browser}")
@@ -360,6 +364,7 @@ def main() -> int:
     stop = {"stop": False}
 
     def request_stop(_signum: int, _frame: object) -> None:
+        """SIGINT 处理器：只置停止标记，让主循环自己退出以便 finally 落盘 cookie。"""
         stop["stop"] = True
 
     previous_handler = signal.getsignal(signal.SIGINT)

@@ -38,6 +38,7 @@ AUTH_NAMES = ("at-main-av", "x-main-av", "sess-at-main-av", "av-profile", "sessi
 
 
 def read_state() -> dict:
+    """读自动化 profile 的 Local State；读不出时打印原因并返回空 dict（诊断不能因此中断）。"""
     path = PROFILE_DIR / "Local State"
     try:
         return json.loads(path.read_text(encoding="utf-8", errors="replace"))
@@ -47,6 +48,7 @@ def read_state() -> dict:
 
 
 def profile_summary(state: dict) -> None:
+    """打印 Local State 里的 last_used、活跃 profile、profile 清单与 os_crypt 密钥类型。"""
     prof = state.get("profile", {})
     print(f"  last_used={prof.get('last_used')!r} "
           f"last_active={prof.get('last_active_profiles')!r}")
@@ -55,6 +57,7 @@ def profile_summary(state: dict) -> None:
 
 
 def disk_cookies() -> None:
+    """遍历 profile 目录下各 profile 的 Cookies 库，只读统计总数与 primevideo/amazon.es cookie 数。"""
     print(f"\n[A2] cookie stores on disk under {PROFILE_DIR}")
     for child in sorted(PROFILE_DIR.iterdir()):
         db = child / "Network/Cookies"
@@ -76,6 +79,7 @@ def disk_cookies() -> None:
 
 
 def browser_census() -> None:
+    """用与 test_playback 相同的启动路径开浏览器，统计 CDP 可见 cookie 并核对认证 cookie 是否可读。"""
     print("\n[B] browser-side view (same launch path as test_playback)")
     with sync_playwright() as p:
         ctx = launch(p)
@@ -105,6 +109,7 @@ def browser_census() -> None:
 
 
 def main() -> int:
+    """依次执行启动前 Local State 检查、磁盘 cookie 普查、浏览器侧普查与启动后复查。"""
     print("[A1] Local State before launch")
     profile_summary(read_state())
     disk_cookies()

@@ -55,6 +55,7 @@ INSPECT_JS = r"""
 
 
 def main() -> int:
+    """打开 HBO 详情页，原样列出所有可见候选控件与视频状态，截图供人工判断播放入口。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("url", help="HBO 详情页，例如 https://play.hbomax.com/show/<uuid>")
     parser.add_argument("--browser", default="edge")

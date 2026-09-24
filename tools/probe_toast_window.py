@@ -57,6 +57,7 @@ def current_error(page: Page, provider) -> dict:
 
 
 def main() -> int:
+    """进入 HBO 正片并拖到开头，每秒采样 contentError，量化字幕提示的可见时间窗。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("url", nargs="?", default=DEFAULT_URL)
     args = parser.parse_args()

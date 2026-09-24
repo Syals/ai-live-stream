@@ -60,6 +60,7 @@ DEEP_JS = """() => {
 
 
 def frame_report(frame: Frame, index: int) -> dict | None:
+    """只读普查一个 frame；求值失败（跨进程/导航中）时打印原因并返回 None。"""
     try:
         return frame.evaluate(DEEP_JS)
     except Exception as exc:  # noqa: BLE001 - 跨进程 frame 求值失败只能降级为无报告
@@ -68,6 +69,12 @@ def frame_report(frame: Frame, index: int) -> dict | None:
 
 
 def main() -> int:
+    """打开 Prime Video 详情页并点播放入口，逐 frame 打印媒体元素结构。
+
+    流程：goto 详情页 → 依次尝试 PLAY_LABELS 点播放入口 → 等待加载 →
+    列出全部 frame 并对每个 frame 执行 DEEP_JS 普查 → 截图存档。
+    返回 0；浏览器上下文在 finally 中关闭。
+    """
     with sync_playwright() as p:
         ctx = launch(p)
         page = ctx.pages[0] if ctx.pages else ctx.new_page()

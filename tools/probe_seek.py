@@ -133,6 +133,7 @@ def keyboard_fallback(page: Page, position: float | None) -> dict:
 
 
 def parse_args() -> argparse.Namespace:
+    """解析入口 URL 与窗口模式参数（默认 Edge --app 应用窗口）。"""
     parser = argparse.ArgumentParser(description="Prime Video 进度条拖到开头探针")
     parser.add_argument("url", nargs="?", default=DEFAULT_URL, help="Prime Video 详情页 URL")
     parser.add_argument("--browser", choices=BROWSER_CHOICES, default="edge")
@@ -142,6 +143,7 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    """全流程探针：预检 profile→起播→等过最小位置→拖进度条到开头→键盘对照→验证身份/错误/续播。"""
     args = parse_args()
     browser = args.browser
     target_profile = profile_dir(browser)
