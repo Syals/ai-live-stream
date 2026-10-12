@@ -11,13 +11,18 @@ Profile 放在项目目录之外：它是 700MB+ 的运行时数据（含数千�
 
 import base64
 import hashlib
+import sys
 from pathlib import Path
 
 from playwright.sync_api import BrowserContext, Page, Playwright
 from playwright.sync_api import Error as PlaywrightError
 
 PROFILE_DIR = Path.home() / "pv-profile"
-SHOTS_DIR = Path(__file__).resolve().parent.parent / "shots"  # 项目根 shots/，位于 agent/ 上一层
+# 冻结成 exe（PyInstaller）后 __file__ 指向解包临时目录，截图要落到 exe 同级的 shots/
+if getattr(sys, "frozen", False):
+    SHOTS_DIR = Path(sys.executable).resolve().parent / "shots"
+else:
+    SHOTS_DIR = Path(__file__).resolve().parent.parent / "shots"  # 项目根 shots/，位于 agent/ 上一层
 PROFILE_NAME = "Default"
 DRM_COMPONENTS = ("WidevineCdm", "MediaFoundationWidevineCdm")
 

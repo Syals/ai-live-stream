@@ -620,6 +620,61 @@ class PlaybackWorker:
              "observed_pages": list(dict.fromkeys(observed_pages))},
         )
 
+    def _decide_play_action(self, page: Page, initial: dict[str, Any]) -> dict[str, Any]:
+        """选择本轮起播动作并执行前置页面动作；失败抛 CommandError 并复位状态。
+
+        三条互斥路径：正片在但暂停 → 机械解锁（先读后按，禁盲 toggle）；人工站点
+        （auto_play=False）只确认推进，不碰页面；auto 站点在详情页找播放入口。
+        正片不存在时绝不走机械解锁——那一下会落到详情页的 hero 预告上。
+        """
+        provider = self.provider
+        feature = provider.feature_state(initial)
+        if feature is not None and feature.get("paused"):
+            # 宿主 pause（录制分段边界）留下的暂停态：机械性解除暂停（先读后按，
+            # 禁盲 toggle）。这不是「续播位置」语义：from_start 随后会把位置砸回 0；
+            # start_mode=resume 时它恰好就是站点原生续播。
+            with self.automation_log_to_stderr():
+                resumed = provider.ensure_playing(page)
+            if not resumed:
+                self.state = WorkerState.BROWSER_OPEN
+                raise CommandError(
+                    "resume_paused_failed",
+                    "The feature player stayed paused after the resume attempt.",
+                    {"provider": provider.id, "feature_player": feature},
+                )
+            return {"action": "resume_paused_playback"}
+        if not provider.auto_play:
+            # 该站点当前走人工点播放（HBO）：不碰页面，只确认正片真在推进。
+            # 注意不能说「没有播放入口」——HBO 详情页有稳定的 [data-testid=play_button]，
+            # 实测点击可启动正片；这里只是因为 auto_play 未启用而交给人工。
+            if feature and not feature.get("paused") and (feature.get("t") or 0) > 0:
+                return {"action": "confirm_human_playback"}
+            self.state = WorkerState.BROWSER_OPEN
+            raise CommandError(
+                provider.no_trigger_error,
+                f"{provider.label} is waiting for a human to start playback: "
+                f"press play in the browser, then start the monitor again.",
+                {"provider": provider.id, "status": initial.get("status"),
+                 "feature_player": feature},
+            )
+        if feature and not feature.get("paused") and (feature.get("t") or 0) > 0:
+            # 正片已经在推进时不能再次点详情页的 Reanudar：该点击会触发一次新导航，
+            # 使本轮的推进确认读到短暂的空探针。
+            return {"action": "already_playing"}
+        with self.automation_log_to_stderr():
+            provider.dismiss_consent(page)
+            trigger, label = find_play_trigger(page)
+        if trigger is None:
+            self.state = WorkerState.BROWSER_OPEN
+            raise CommandError(
+                provider.no_trigger_error,
+                "No playable top-level entry was found on the selected detail page.",
+                {"visible_labels": initial.get("buttons", [])},
+            )
+        with self.automation_log_to_stderr():
+            return {"action": "click_play_trigger", "label": label,
+                    "input": click_trigger(page, trigger)}
+
     def start_playback_monitor(self, params: dict[str, Any]) -> dict[str, Any]:
         """启动一轮播放监控生命周期：校验参数与状态机约束，可选恢复上次中断
         目标（recovery_target 命中时导航到 detail_url），点播放/确认人工播放，
@@ -710,42 +765,7 @@ class PlaybackWorker:
                 {"provider": provider.id},
             )
 
-        action: dict[str, Any]
-        feature = provider.feature_state(initial)
-        if not provider.auto_play:
-            # 该站点当前走人工点播放（HBO）：不碰页面，只确认正片真在推进。
-            # 注意不能说「没有播放入口」——HBO 详情页有稳定的 [data-testid=play_button]，
-            # 实测点击可启动正片；这里只是因为 auto_play 未启用而交给人工。
-            if feature and not feature.get("paused") and (feature.get("t") or 0) > 0:
-                action = {"action": "confirm_human_playback"}
-            else:
-                self.state = WorkerState.BROWSER_OPEN
-                raise CommandError(
-                    provider.no_trigger_error,
-                    f"{provider.label} is waiting for a human to start playback: "
-                    f"press play in the browser, then start the monitor again.",
-                    {"provider": provider.id, "status": initial.get("status"),
-                     "feature_player": feature},
-                )
-        else:
-            if feature and not feature.get("paused") and (feature.get("t") or 0) > 0:
-                # 正片已经在推进时不能再次点详情页的 Reanudar：该点击会触发一次新导航，
-                # 使本轮的推进确认读到短暂的空探针。
-                action = {"action": "already_playing"}
-            else:
-                with self.automation_log_to_stderr():
-                    provider.dismiss_consent(page)
-                    trigger, label = find_play_trigger(page)
-                if trigger is None:
-                    self.state = WorkerState.BROWSER_OPEN
-                    raise CommandError(
-                        provider.no_trigger_error,
-                        "No playable top-level entry was found on the selected detail page.",
-                        {"visible_labels": initial.get("buttons", [])},
-                    )
-                with self.automation_log_to_stderr():
-                    action = {"action": "click_play_trigger", "label": label,
-                              "input": click_trigger(page, trigger)}
+        action = self._decide_play_action(page, initial)
 
         try:
             started = self._wait_for_advance(page)
@@ -1209,6 +1229,57 @@ class PlaybackWorker:
             "detail": result,
         }
 
+    def pause_playback(self, params: dict[str, Any]) -> dict[str, Any]:
+        """暂停正片并结束本轮监控生命周期（宿主录制任务的收口动作）。
+
+        语义边界：先读 ``paused`` 再决定按 Space（复用 ``provider.ensure_paused``，
+        禁盲 toggle）；只有确认读到 ``paused=True`` 才算成功并停监控——读不到正片
+        不按键直接报错，按了读不回成功也报错且监控原地不动，宿主可继续查状态。
+        返回的位置是暂停态读数（冻结值），可作录制分段边界对账。
+        """
+        self._require_context()
+        requested_session = params.get("session_id")
+        if requested_session and requested_session != self.session_id:
+            raise CommandError("unknown_session", "session_id does not match the active browser session.")
+        page = self.page
+        if page is None or page.is_closed():
+            raise CommandError("page_not_available", "No active browser page is available.")
+        provider = self.provider
+        before = provider.read_state(page)
+        before_feature = provider.feature_state(before) if before is not None else None
+        if before_feature is None:
+            raise CommandError(
+                "feature_player_missing",
+                f"No feature player to pause on the {provider.label} page.",
+                {"provider": provider.id, "status": (before or {}).get("status")},
+            )
+        before_paused = bool(before_feature.get("paused"))
+        with self.automation_log_to_stderr():
+            after_paused = provider.ensure_paused(page)
+        if not after_paused:
+            raise CommandError(
+                "pause_not_confirmed",
+                "The feature player did not confirm paused after the pause action.",
+                {"before_paused": before_paused, "after_paused": after_paused},
+            )
+        paused_state = provider.read_state(page)
+        position_seconds = provider.time_of(paused_state)
+        monitor_stopped = self.monitoring or self.state in {
+            WorkerState.STARTING,
+            WorkerState.INTERRUPTED_WAITING,
+        }
+        if monitor_stopped:
+            self.stop_monitor({"keep_browser_open": True})
+        self.event("playback_paused_by_host", before_paused=before_paused,
+                   position_seconds=position_seconds, monitor_stopped=monitor_stopped)
+        return {
+            **self._browser_data(),
+            "before_paused": before_paused,
+            "after_paused": True,
+            "position_seconds": position_seconds,
+            "monitor_stopped": monitor_stopped,
+        }
+
     def stop_monitor(self, params: dict[str, Any]) -> dict[str, Any]:
         """停止监控生命周期：置 cancel_requested 并回 BROWSER_OPEN 态；
         keep_browser_open=False 时连浏览器一并关闭。返回是否此前确在监控中。"""
@@ -1278,6 +1349,7 @@ class PlaybackWorker:
                 "start_playback_monitor": lambda: self.start_playback_monitor(params),
                 "get_playback_state": lambda: self.get_playback_state(params),
                 "seek_to_start": lambda: self.seek_to_start(params),
+                "pause_playback": lambda: self.pause_playback(params),
                 "stop_monitor": lambda: self.stop_monitor(params),
                 "close_browser": lambda: self.close_browser(params),
                 "shutdown": self._shutdown_command,
@@ -1323,7 +1395,7 @@ class PlaybackWorker:
                 ok=False,
                 error=CommandError("worker_not_ready", "Playwright runtime has not started."),
             )
-        if command.get("method") == "stop_monitor":
+        if command.get("method") in ("stop_monitor", "pause_playback"):
             self.cancel_requested.set()
         reply: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
         self.commands.put(CommandEnvelope(command=command, reply=reply))
@@ -1355,7 +1427,7 @@ class PlaybackWorker:
             except json.JSONDecodeError:
                 self.commands.put({"_invalid_json": True})
                 continue
-            if isinstance(command, dict) and command.get("method") == "stop_monitor":
+            if isinstance(command, dict) and command.get("method") in ("stop_monitor", "pause_playback"):
                 self.cancel_requested.set()
             self.commands.put(command if isinstance(command, dict) else {"_invalid_json": True})
         self.commands.put(None)

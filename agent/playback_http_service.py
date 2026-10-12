@@ -334,10 +334,11 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         """路由 POST：/v1/debug、/v1/sessions（开会话）、monitor/start|stop、
-        seek-to-start、/v1/shutdown。
+        seek-to-start、pause、/v1/shutdown。
 
         monitor/start 在 Agent 忙碌时返回 409 agent_owns_recovery；Agent 模式下
-        monitor/stop 会先取消该会话的 Agent 任务再停监控。
+        monitor/stop 与 pause 会先取消该会话的 Agent 任务再执行（二者都是
+        任务收口动作，宿主有权终止恢复）。
         """
         parsed = urlsplit(self.path)
         segments = [part for part in PurePosixPath(parsed.path).parts if part != "/"]
@@ -372,6 +373,15 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
                 self._send_core_response(
                     self.application.command(
                         "stop_monitor", {**body, "session_id": session_id}, timeout_seconds=10
+                    )
+                )
+                return
+            if segments[3:] == ["pause"]:
+                if self.application.agent is not None:
+                    self.application.agent.cancel_session(session_id)
+                self._send_core_response(
+                    self.application.command(
+                        "pause_playback", {**body, "session_id": session_id}, timeout_seconds=15
                     )
                 )
                 return
