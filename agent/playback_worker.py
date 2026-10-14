@@ -30,14 +30,17 @@ from enum import Enum
 from typing import Any, TextIO
 from uuid import uuid4
 
-from playwright.sync_api import BrowserContext, Error as PlaywrightError, Page, Playwright, sync_playwright
 from playback_recovery import (
     MAX_NETWORK_FAILURES,
     RecoveryStore,
     default_debug_log_path,
     safe_url,
+)
+from playback_recovery import (
     utc_now as recovery_utc_now,
 )
+from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
+from playwright.sync_api import Error as PlaywrightError
 from providers import (
     CONTROLS_FADE_TIMEOUT_SECONDS,
     DEFAULT_PROVIDER,
@@ -56,6 +59,8 @@ from win_fullscreen import (
     focus_unique_chrome_window,
     position_unique_chrome_window,
     send_f11,
+)
+from win_fullscreen import (
     snapshot as window_snapshot,
 )
 
@@ -325,10 +330,16 @@ class PlaybackWorker:
         }
 
     def _selected_detail_page(self) -> Page:
-        """选出唯一的 provider 目标详情页；无目标页或多个目标页均抛 CommandError
-        （provider.selection_error / ambiguous_selection），强制调用方保持单标签。"""
+        """选出唯一的 provider 页面；无 provider 页或多个 provider 页均抛 CommandError
+        （provider.selection_error / ambiguous_selection），强制调用方保持单标签。
+
+        URL 判据是**主机级模糊匹配**（``host_belongs_to``），只要页面属于该 provider
+        的域名就算找到：详情页路径形态很多（新剧集页/深链/带 query），严格路径前缀会把
+        已选定的页面误判成「没有页面」。真正「是否已选定一集」由后续步骤判定
+        （``manual_selection_required`` / ``play_trigger_not_found``）。
+        """
         provider = self.provider
-        candidates = [page for page in self._pages() if provider.is_target_url(page.url)]
+        candidates = [page for page in self._pages() if host_belongs_to(provider, page.url)]
         if len(candidates) == 1:
             return candidates[0]
         if not candidates:
@@ -530,10 +541,11 @@ class PlaybackWorker:
             page.wait_for_timeout(500)
 
     def _entry_url(self, provider: Provider, requested: Any) -> str:
-        """校验调用方传入的 URL 属于该 provider，否则退回 provider 入口页。
+        """校验调用方传入的 URL，返回开窗入口 URL。
 
-        跨站点传参（如给 hbo 传亚马逊详情页）不报错而是退回入口页：调用方拿到真实
-        URL 后可自行判断，比直接失败更利于自愈。非法字符串才拒绝。
+        省略 → ``provider.home_url``；非字符串/非 http(s) → ``invalid_url``；
+        域名不属于该 provider → ``url_not_for_provider``（不再退回入口页——
+        退回会把调用方传错的 URL 静默换成首页）。
         """
         if requested is None:
             return provider.home_url
@@ -1035,7 +1047,10 @@ class PlaybackWorker:
         if page is None or page.is_closed() or self.context is None:
             self._close_browser(reason="browser_window_closed", emit_event=True)
             return
-        if not provider.is_target_url(page.url):
+        # 模糊匹配：只要还在 provider 域名内就算同一页面。严格路径前缀会把
+        # 站内导航（播放页 → 详情页）或未知路径形态误报成 page_navigated，
+        # 一进监控就 _escalate 把 monitoring 关掉。
+        if not host_belongs_to(provider, page.url):
             self._escalate("page_navigated", {"url": page.url, "target_url": self.target_url})
             return
 
