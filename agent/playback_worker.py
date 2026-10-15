@@ -715,7 +715,8 @@ class PlaybackWorker:
         requested_session = params.get("session_id")
         if requested_session and requested_session != self.session_id:
             raise CommandError("unknown_session", "session_id does not match the active browser session.")
-        start_mode = params.get("start_mode", "from_start")
+        # 默认 resume：从头开始只由显式 start_mode=from_start 触发。
+        start_mode = params.get("start_mode", "resume")
         if start_mode not in ("resume", "from_start"):
             raise CommandError(
                 "invalid_start_mode", "start_mode must be resume or from_start."

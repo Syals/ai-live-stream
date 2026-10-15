@@ -382,7 +382,7 @@
     "/v1/sessions/{session_id}/monitor/start": {
       "post": {
         "summary": "启动播放监控生命周期",
-        "description": "确认（或驱动）正片推进，可选先回到开头、进全屏，然后进入 `monitoring` 态并周期采样，发 `monitor_started` 事件。\n\n### 请求参数（requestBody，全部可省略）\n\n| 参数 | 类型 | 必填 | 默认值 | 说明 |\n| --- | --- | --- | --- | --- |\n| `start_mode` | string | 否 | `from_start` | `from_start`：启动/确认播放后**先 seek 回开头**，再做收敛序列（暂停 → 暂停态读落点 → 等进度栏自然消退 → 恢复播放）；落点不在开头（>2 秒 + 已播时长）→ `start_from_beginning_failed`（details 带 `seek_result`/`after_seek`）。`resume`：从当前位置直接确认推进，不做 seek |\n| `fullscreen` | boolean | 否 | `false` | `true` 时对标题匹配的浏览器窗口发送**浏览器级 F11**（非页面级 document.fullscreen）。验收判据：innerHeight 增幅 ≥60 且无 document.fullscreenElement；失败 → `fullscreen_failed`（details 带 before/after 几何与窗口矩形）。非 boolean → `invalid_fullscreen` |\n| `sample_interval_seconds` | number | 否 | `5.0` | 监控采样间隔（秒）。取值 `2.0`–`60.0`，越界或非数字 → `invalid_interval`。决定 `playback_heartbeat` 的频率 |\n| `session_id` | string | 否 | — | 会话校验用；**path 参数优先**，一般不用传 |\n\n### 行为要点\n\n- **中断自动恢复**：存在同 provider + 同观看档案的上次中断目标时，自动导航回该 `detail_url` 再启动，调用方不需要传 URL。\n- 启动前会用会话的 `display_target` **重新归位窗口**（失败 → `display_target_failed`）。\n- `auto_play=false` 的站点（`hbo`/`netflix`/`disneyplus`）**不点任何页面元素**，只确认正片已在推进：已在播放 → `play_action=confirm_human_playback`；未在播放 → `manual_selection_required`（提示人工点播放后重试）。\n- `aws`（`auto_play=true`）：已在播放 → `already_playing`（不会重复点入口造成二次导航）；否则自动点播放入口（找不到 → `play_trigger_not_found`）。\n- 状态机约束：已在监控 → `monitor_already_running`；处于 `interrupted_waiting` → `monitor_stop_required`（必须先 monitor/stop）；Agent 自主恢复接管中 → HTTP 层 **409** `agent_owns_recovery`。\n- 参数/状态校验失败时状态回退到 `browser_open`，浏览器保持打开。\n- `monitor/stop` 可取消进行中的启动：报 `start_cancelled`。\n\n### 响应 `data` 字段（MonitorStartData = SessionData + metadata）\n\n| 字段 | 类型 | 说明 |\n| --- | --- | --- |\n| （继承 SessionData 全部字段） | — | 此时 `state=monitoring`、`monitoring=true` |\n| `metadata.provider` | string | 本轮 provider |\n| `metadata.detail_url` | string | 本轮监控目标 URL（已脱敏去 query） |\n| `metadata.title` | string\\|null | 页面标题 |\n| `metadata.feature_player` | object | 正片播放器快照（`t`/`paused`/`ready`/`duration` 等，随 provider 略异） |\n| `metadata.viewing_profile` | string\\|null | 观看档案指纹 |\n| `metadata.widevine` | object | Widevine CDM 报告 |\n| `metadata.play_action` | object | 本轮播放动作：`action`（`already_playing` / `confirm_human_playback` / `click_play_trigger`，附 `label`/`input`）+ `start_mode` + 可选 `seek_to_start`（`mechanism`/`paused_before_wait`/`controls_hidden`/`controls_fade_seconds`/`resumed`）+ 可选 `fullscreen` |\n| `metadata.start_mode` | string | 本轮生效的 `start_mode` |",
+        "description": "确认（或驱动）正片推进，可选先回到开头、进全屏，然后进入 `monitoring` 态并周期采样，发 `monitor_started` 事件。\n\n### 请求参数（requestBody，全部可省略）\n\n| 参数 | 类型 | 必填 | 默认值 | 说明 |\n| --- | --- | --- | --- | --- |\n| `start_mode` | string | 否 | `resume` | `resume`（默认）：从当前位置直接确认推进，不做 seek。`from_start`：启动/确认播放后**先 seek 回开头**，再做收敛序列（暂停 → 暂停态读落点 → 等进度栏自然消退 → 恢复播放）；落点不在开头（>2 秒 + 已播时长）→ `start_from_beginning_failed`（details 带 `seek_result`/`after_seek`） |\n| `fullscreen` | boolean | 否 | `false` | `true` 时对标题匹配的浏览器窗口发送**浏览器级 F11**（非页面级 document.fullscreen）。验收判据：innerHeight 增幅 ≥60 且无 document.fullscreenElement；失败 → `fullscreen_failed`（details 带 before/after 几何与窗口矩形）。非 boolean → `invalid_fullscreen` |\n| `sample_interval_seconds` | number | 否 | `5.0` | 监控采样间隔（秒）。取值 `2.0`–`60.0`，越界或非数字 → `invalid_interval`。决定 `playback_heartbeat` 的频率 |\n| `session_id` | string | 否 | — | 会话校验用；**path 参数优先**，一般不用传 |\n\n### 行为要点\n\n- **中断自动恢复**：存在同 provider + 同观看档案的上次中断目标时，自动导航回该 `detail_url` 再启动，调用方不需要传 URL。\n- 启动前会用会话的 `display_target` **重新归位窗口**（失败 → `display_target_failed`）。\n- `auto_play=false` 的站点（`hbo`/`netflix`/`disneyplus`）**不点任何页面元素**，只确认正片已在推进：已在播放 → `play_action=confirm_human_playback`；未在播放 → `manual_selection_required`（提示人工点播放后重试）。\n- `aws`（`auto_play=true`）：已在播放 → `already_playing`（不会重复点入口造成二次导航）；否则自动点播放入口（找不到 → `play_trigger_not_found`）。\n- 状态机约束：已在监控 → `monitor_already_running`；处于 `interrupted_waiting` → `monitor_stop_required`（必须先 monitor/stop）；Agent 自主恢复接管中 → HTTP 层 **409** `agent_owns_recovery`。\n- 参数/状态校验失败时状态回退到 `browser_open`，浏览器保持打开。\n- `monitor/stop` 可取消进行中的启动：报 `start_cancelled`。\n\n### 响应 `data` 字段（MonitorStartData = SessionData + metadata）\n\n| 字段 | 类型 | 说明 |\n| --- | --- | --- |\n| （继承 SessionData 全部字段） | — | 此时 `state=monitoring`、`monitoring=true` |\n| `metadata.provider` | string | 本轮 provider |\n| `metadata.detail_url` | string | 本轮监控目标 URL（已脱敏去 query） |\n| `metadata.title` | string\\|null | 页面标题 |\n| `metadata.feature_player` | object | 正片播放器快照（`t`/`paused`/`ready`/`duration` 等，随 provider 略异） |\n| `metadata.viewing_profile` | string\\|null | 观看档案指纹 |\n| `metadata.widevine` | object | Widevine CDM 报告 |\n| `metadata.play_action` | object | 本轮播放动作：`action`（`already_playing` / `confirm_human_playback` / `click_play_trigger`，附 `label`/`input`）+ `start_mode` + 可选 `seek_to_start`（`mechanism`/`paused_before_wait`/`controls_hidden`/`controls_fade_seconds`/`resumed`）+ 可选 `fullscreen` |\n| `metadata.start_mode` | string | 本轮生效的 `start_mode` |",
         "operationId": "startPlaybackMonitor",
         "tags": [
           "Monitor"
@@ -405,9 +405,9 @@
                 "$ref": "#/components/schemas/MonitorStartRequest"
               },
               "examples": {
-                "default_from_start": {
+                "default_resume": {
                   "value": {},
-                  "summary": "最简调用：from_start + 不进全屏"
+                  "summary": "最简调用：resume（默认，不 seek）+ 不进全屏"
                 },
                 "from_start_fullscreen": {
                   "value": {
@@ -1461,8 +1461,8 @@
               "resume",
               "from_start"
             ],
-            "default": "from_start",
-            "description": "`from_start`（默认）= 启动后先 seek 回开头再做收敛序列（暂停 → 暂停态读落点 → 等进度栏自然消退 → 恢复播放），落点判据失败报 `start_from_beginning_failed`；`resume` = 从当前位置确认推进，不做 seek。非法值 → `invalid_start_mode`"
+            "default": "resume",
+            "description": "`resume`（默认）= 从当前位置确认推进，不做 seek；`from_start` = 显式传入时先 seek 回开头再做收敛序列（暂停 → 暂停态读落点 → 等进度栏自然消退 → 恢复播放），落点判据失败报 `start_from_beginning_failed`。非法值 → `invalid_start_mode`"
           },
           "fullscreen": {
             "type": "boolean",
