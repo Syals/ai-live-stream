@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,7 +37,10 @@ def default_state_path() -> Path:
 
 
 def default_debug_log_path() -> Path:
-    """调试日志默认路径（运行目录下的 playback-debug.log）。"""
+    """调试日志默认路径：打包成 exe（PyInstaller 等）时与 exe 同目录，便于就地查看；
+    开发态仍写 LOCALAPPDATA 运行目录，避免污染源码树。"""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "playback-debug.log"
     return default_runtime_directory() / "playback-debug.log"
 
 

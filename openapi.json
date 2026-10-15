@@ -560,7 +560,7 @@
     "/v1/sessions/{session_id}/monitor/stop": {
       "post": {
         "summary": "停止播放监控",
-        "description": "置取消标记并回到 `browser_open` 态；对 `starting`（打断进行中的启动，Worker 报 `start_cancelled`）与 `interrupted_waiting` 同样有效。发 `monitor_stopped` 事件。\n\n### 请求参数（requestBody，全部可省略）\n\n| 参数 | 类型 | 必填 | 默认值 | 说明 |\n| --- | --- | --- | --- | --- |\n| `keep_browser_open` | boolean | 否 | `true` | `false` 时连浏览器一并关闭（cookie 落盘），并发 `browser_closed`（reason=`stop_monitor_requested_close`）。非 boolean → `invalid_keep_browser_open` |\n| `session_id` | string | 否 | — | 会话校验用；**path 参数优先** |\n\n### 中断恢复流程约束\n\n收到 `playback_interrupted` 后（`interrupted_waiting` 态），**必须**先调用本接口，\n再按 `retry_policy`（5s / 10s / 20s / 之后固定 20s 无限重试）重新 `monitor/start`。\n跳过 stop 直接 start 会报 `monitor_stop_required`。\n\n### 响应 `data` 字段（MonitorStopData = SessionData + 2 字段）\n\n| 字段 | 类型 | 说明 |\n| --- | --- | --- |\n| （继承 SessionData 全部字段） | — | 此时 `state=browser_open`（或 `idle`，若浏览器一并关闭） |\n| `was_monitoring` | boolean | 调用前是否处于 `monitoring` / `starting` / `interrupted_waiting`（用于判断这算不算一次真停止） |\n| `keep_browser_open` | boolean | 回显本次生效值 |",
+        "description": "置取消标记并回到 `browser_open` 态，已处于 `ended` 且保留浏览器时保留 `ended`；对 `starting`（打断进行中的启动，Worker 报 `start_cancelled`）与 `interrupted_waiting` 同样有效。发 `monitor_stopped` 事件。\n\n### 请求参数（requestBody，全部可省略）\n\n| 参数 | 类型 | 必填 | 默认值 | 说明 |\n| --- | --- | --- | --- | --- |\n| `keep_browser_open` | boolean | 否 | `true` | `false` 时连浏览器一并关闭（cookie 落盘），并发 `browser_closed`（reason=`stop_monitor_requested_close`）。非 boolean → `invalid_keep_browser_open` |\n| `session_id` | string | 否 | — | 会话校验用；**path 参数优先** |\n\n### 中断恢复流程约束\n\n收到 `playback_interrupted` 后（`interrupted_waiting` 态），**必须**先调用本接口，\n再按 `retry_policy`（5s / 10s / 20s / 之后固定 20s 无限重试）重新 `monitor/start`。\n跳过 stop 直接 start 会报 `monitor_stop_required`。\n\n### 响应 `data` 字段（MonitorStopData = SessionData + 2 字段）\n\n| 字段 | 类型 | 说明 |\n| --- | --- | --- |\n| （继承 SessionData 全部字段） | — | 此时 `state=browser_open`；已结束且保留浏览器时为 `ended`，浏览器一并关闭时为 `idle` |\n| `was_monitoring` | boolean | 调用前是否处于 `monitoring` / `starting` / `interrupted_waiting`（用于判断这算不算一次真停止） |\n| `keep_browser_open` | boolean | 回显本次生效值 |",
         "operationId": "stopPlaybackMonitor",
         "tags": [
           "Monitor"
@@ -1442,9 +1442,10 @@
           "browser_open",
           "starting",
           "monitoring",
-          "interrupted_waiting"
+          "interrupted_waiting",
+          "ended"
         ],
-        "description": "会话状态机。`idle`=无浏览器；`browser_open`=窗口已开未监控；`starting`=monitor/start 执行中（可被 stop 打断为 start_cancelled）；`monitoring`=周期采样中；`interrupted_waiting`=已确认播放中断并停止采样，必须先 monitor/stop 才能 monitor/start（否则 monitor_stop_required）"
+        "description": "会话状态机。`idle`=无浏览器；`browser_open`=窗口已开未监控；`starting`=monitor/start 执行中（可被 stop 打断为 start_cancelled）；`monitoring`=周期采样中；`interrupted_waiting`=已确认播放中断并停止采样，必须先 monitor/stop 才能 monitor/start（否则 monitor_stop_required）；`ended`=正片 ended 为 true 或非暂停时位置达到总时长减 1 秒，停止采样但保留浏览器，并发 playback_ended（回调 JSON 顶层 state=ended、status=ended，保留 event=playback_ended）。GET /v1/sessions/{session_id} 的 data.state 返回 ended；monitor/stop 保留浏览器时保留 ended，可直接 monitor/start 开启新生命周期，关闭浏览器后回 idle"
       },
       "MonitorStartRequest": {
         "type": "object",

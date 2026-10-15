@@ -116,6 +116,7 @@ class WorkerState(str, Enum):
     STARTING = "starting"
     MONITORING = "monitoring"
     INTERRUPTED_WAITING = "interrupted_waiting"
+    ENDED = "ended"
 
 
 class CommandError(Exception):
@@ -1027,6 +1028,7 @@ class PlaybackWorker:
         self._monitor_record(snapshot, status)
         self.event(
             event_name,
+            state=self.state.value,
             status=status,
             snapshot=snapshot,
             target_url=self.target_url,
@@ -1075,6 +1077,12 @@ class PlaybackWorker:
             if feature is None:
                 self.stall_samples += 1
                 self._emit_observation("playback_heartbeat", snapshot, "feature_player_missing")
+            elif feature.get("ended") is True:
+                self.monitoring = False
+                self.next_sample_at = None
+                self.state = WorkerState.ENDED
+                self._emit_observation("playback_ended", snapshot, "ended")
+                return
             elif feature.get("size") == "0x0":
                 # 用户主动暂停时正片仍是可见的；0x0 表示正片 DOM 已被 Prime 收起，
                 # 页面只剩 hero 预告，不能将这种播放器消失伪装成正常暂停。
@@ -1101,7 +1109,7 @@ class PlaybackWorker:
                 ):
                     self.monitoring = False
                     self.next_sample_at = None
-                    self.state = WorkerState.BROWSER_OPEN
+                    self.state = WorkerState.ENDED
                     self._emit_observation("playback_ended", snapshot, "ended")
                     return
                 if provider.monotonic_position:
@@ -1296,7 +1304,7 @@ class PlaybackWorker:
         }
 
     def stop_monitor(self, params: dict[str, Any]) -> dict[str, Any]:
-        """停止监控生命周期：置 cancel_requested 并回 BROWSER_OPEN 态；
+        """停止监控生命周期：置 cancel_requested 并回 BROWSER_OPEN 态，已结束则保留 ENDED；
         keep_browser_open=False 时连浏览器一并关闭。返回是否此前确在监控中。"""
         self._require_context()
         requested_session = params.get("session_id")
@@ -1313,7 +1321,8 @@ class PlaybackWorker:
         self.monitoring = False
         self.next_sample_at = None
         self.stall_samples = 0
-        self.state = WorkerState.BROWSER_OPEN
+        if self.state is not WorkerState.ENDED:
+            self.state = WorkerState.BROWSER_OPEN
         self.debug("monitor_stopped", was_monitoring=was_monitoring,
                    keep_browser_open=keep_browser_open)
         self.event("monitor_stopped", was_monitoring=was_monitoring, keep_browser_open=keep_browser_open)

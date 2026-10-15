@@ -42,6 +42,7 @@ def profile_dir(browser: str = "chrome") -> Path:
 
 ARGS = [
     f"--profile-directory={PROFILE_NAME}",
+    "--disable-gpu",
     # 绕过自动播放限制：仅浏览器启动参数，不修改网页
     "--autoplay-policy=no-user-gesture-required",
 ]

@@ -46,6 +46,7 @@ VIDEO_JS = r"""() => {
     duration: v.duration && isFinite(v.duration) ? Math.round(v.duration * 100) / 100 : null,
     t: Math.round(v.currentTime * 100) / 100,
     paused: v.paused,
+    ended: v.ended,
     muted: v.muted,
     ready: v.readyState,
     volume: Math.round((v.volume || 0) * 100) / 100,
