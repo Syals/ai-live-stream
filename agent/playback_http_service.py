@@ -179,12 +179,16 @@ class PlaybackApiApplication:
     """HTTP transport 与唯一 Playwright 线程之间的安全边界。"""
 
     def __init__(self, stderr: Any, agent_model: ModelClient | None = None,
-                 *, agent_allow_from_start: bool = False) -> None:
+                 *, agent_allow_from_start: bool = False,
+                 callback_port: int | None = None) -> None:
         """组装回调分发器、Worker 与可选 Agent，并准备核心线程（不启动）。
 
         agent_model 非 None 时创建 RecoveryAgent 并把 recovery_owner 切为 ``agent``，
         使中断恢复由 Agent 而非 C++ 宿主接管。
         """
+        self.default_callback_url = (EventCallbackDispatcher.validate_callback_url(
+            f"http://{DEFAULT_HOST}:{callback_port}/events"
+        ) if callback_port is not None else None)
         self.callbacks = EventCallbackDispatcher(stderr)
         self.core = PlaybackWorker(None, stderr, on_event=self._on_event)
         self.agent = (RecoveryAgent(agent_model, self._agent_command, self.core.recovery_store,
@@ -254,7 +258,9 @@ class PlaybackApiApplication:
         CallbackConfigurationError 会向上抛给 handler 转 400。
         """
         with self._session_lock:
-            previous_callback_url = self.callbacks.configure(params.get("callback_url"))
+            previous_callback_url = self.callbacks.configure(
+                params.get("callback_url", self.default_callback_url)
+            )
             response = self.command(
                 "open_browser",
                 {key: value for key, value in params.items() if key != "callback_url"},
@@ -474,10 +480,14 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Local playback HTTP API (Prime Video / HBO Max / Netflix)")
     parser.add_argument("--host", default=DEFAULT_HOST, choices=[DEFAULT_HOST])
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--callback-port", type=int,
+                        help="Default C++ callback port at http://127.0.0.1:<port>/events")
     parser.add_argument("--agent-provider", choices=("openai", "anthropic", "google"))
     parser.add_argument("--agent-model", help="Explicit official API model ID (requires --agent-provider)")
     parser.add_argument("--agent-allow-from-start", action="store_true")
     args = parser.parse_args()
+    if args.callback_port is not None and not 1 <= args.callback_port <= 65535:
+        parser.error("--callback-port must be between 1 and 65535")
     if bool(args.agent_provider) != bool(args.agent_model):
         parser.error("--agent-provider and --agent-model must be supplied together")
     if args.agent_allow_from_start and not args.agent_provider:
@@ -498,7 +508,8 @@ def main() -> int:
         sys.stderr.write(f"[playback_http] agent configuration: {exc}\n")
         return 2
     application = PlaybackApiApplication(sys.stderr, model,
-                                         agent_allow_from_start=args.agent_allow_from_start)
+                                         agent_allow_from_start=args.agent_allow_from_start,
+                                         callback_port=args.callback_port)
     try:
         application.start_core()
         handler = type("BoundPlaybackApiHandler", (PlaybackApiHandler,), {"application": application})
