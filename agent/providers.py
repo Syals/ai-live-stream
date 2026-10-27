@@ -278,6 +278,8 @@ class Provider:
     # 页面选不中目标时的错误码
     selection_error: str
     # 「回到开头」后的收敛动作（worker 统一编排，四站各自装配）：
+    #   set_playing_quiet    —— 先试站点自己的媒体接口（元素 play()/pause()，**零输入事件**，
+    #                           因此不会唤出控件）；只做尝试与如实回报，不自己退回按键；
     #   ensure_paused        —— 先读 ``paused`` 再决定是否按 Space（禁盲 toggle），
     #                           读不到正片返回 None 且不按键；
     #   controls_visible     —— 纯 DOM 探针（**绝不移动指针**）：进度条在页面上即视为控件展开；
@@ -287,6 +289,8 @@ class Provider:
     controls_visible: Callable[[Any], bool]
     wait_controls_hidden: Callable[[Any], bool]
     ensure_playing: Callable[[Any], bool]
+    # 必填（无默认值）：新增 Provider 漏装配会在 import 时就 TypeError，不会留到运行时才发现。
+    set_playing_quiet: Callable[[Any, bool], dict[str, Any]]
     # 停滞判据的时间窗（秒）：位置读数在这个窗口内一直没变才算停滞。
     # 不能按「采样次数」算：位置读数的刷新粒度因站点而异，Disney+ 在 Chrome 上实测
     # 有数秒空档（门控刷新），按 3 次采样判就会误报，而 `monitor_tick` 的位置就是用它
@@ -427,10 +431,9 @@ def hover_visible_player(page: Any, settle_ms: int = 400) -> None:
 
 # 「回到开头」之后的收敛序列（worker 统一编排，四站共用）：
 #   暂停 → 读落点 → 等进度栏自然消退 → 恢复播放。
-# 顺序不可换：暂停态位置冻结，落点读数才等于真实落点；而只有暂停且指针不动时
-# 站点才会自动收起进度栏（任何**真实位移**都会把隐藏计时重置）。
-CONTROLS_FADE_TIMEOUT_SECONDS = 10.0
-CONTROLS_FADE_POLL_MS = 500
+# 顺序不可换：暂停态位置冻结，落点读数才等于真实落点；而指针不动时站点才会自动
+# 收起进度栏（任何**真实位移**都会把隐藏计时重置）。因此暂停与恢复都先走
+# ``set_playing_quiet``：走原生按键时「等消退」必然被下一次按键抹掉。
 # 暂停/恢复各自的原生按键重试次数（每次间隔 1 秒，与实测的按键生效延迟同量级）
 CONTROL_KEY_ATTEMPTS = 6
 # 等控件自然收回的预算。实测（`tools/probe_controls_fade.py`，Disney+ Chrome，
@@ -440,6 +443,9 @@ CONTROL_KEY_ATTEMPTS = 6
 # 站点的隐藏时长，因此 `controls_fade_seconds` 常读到 0 —— 这是预期，不是假阴性。
 CONTROLS_FADE_TIMEOUT_SECONDS = 10.0
 CONTROLS_FADE_POLL_MS = 500
+# 元素自己承认切换后，等 provider 读数跟上的预算（控制器不跟就算静默路径失败）
+QUIET_CONTROL_POLL_MS = 250
+QUIET_CONTROL_TIMEOUT_SECONDS = 3.0
 
 
 def _media_feature_of(state: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -510,6 +516,41 @@ def _ensure_playing(page: Any, *, reader: Callable[[Any], dict[str, Any] | None]
     page.wait_for_timeout(1_500)
     paused = _paused_of(page, reader, feature_of)
     return paused is not None and not paused
+
+
+def _set_playing_quiet(page: Any, want_playing: bool, *,
+                       reader: Callable[[Any], dict[str, Any] | None],
+                       feature_of: Callable[[dict[str, Any] | None], dict[str, Any] | None],
+                       ) -> dict[str, Any]:
+    """用站点自己的媒体接口切换播放/暂停：**零输入事件**，因此不会唤出控件。
+
+    只尝试与如实回报，**不自己退回原生按键**（退回由 worker 编排，它要把走了哪条路写进证据）。
+    验证走 provider 自己的读数：``play()`` 的 Promise 只代表元素开始播，而 Disney+ 上
+    只有 ``paused`` 可信（``currentTime`` 被接管、内容时间门控刷新）。
+    """
+    from media_probe import set_media_playing
+
+    feature = feature_of(reader(page))
+    if feature is None:
+        return {"ok": False, "mechanism": "none", "reason": "no_feature_player"}
+    result = set_media_playing(page, feature, want_playing)
+    if not result.get("applied"):
+        return {"ok": False, "mechanism": "none", "reason": result.get("reason") or "not_applied",
+                "element": result}
+    waited = 0.0
+    while True:
+        paused = _paused_of(page, reader, feature_of)
+        if paused is None:
+            return {"ok": False, "mechanism": "media_element",
+                    "reason": "feature_unreadable", "element": result}
+        if paused is (not want_playing):
+            return {"ok": True, "mechanism": "media_element",
+                    "seconds": round(waited, 2), "identity": result.get("identity")}
+        if waited >= QUIET_CONTROL_TIMEOUT_SECONDS:
+            return {"ok": False, "mechanism": "media_element",
+                    "reason": "provider_did_not_follow", "paused": paused, "element": result}
+        page.wait_for_timeout(QUIET_CONTROL_POLL_MS)
+        waited += QUIET_CONTROL_POLL_MS / 1000.0
 
 
 def _wait_controls_hidden(page: Any, *, controls_visible: Callable[[Any], bool],
@@ -1207,6 +1248,8 @@ PROVIDERS: dict[str, Provider] = {
         controls_visible=_prime_controls_visible,
         wait_controls_hidden=partial(_wait_controls_hidden, controls_visible=_prime_controls_visible),
         ensure_playing=partial(_ensure_playing, reader=_prime_read_state, feature_of=feature_state),
+        set_playing_quiet=partial(_set_playing_quiet, reader=_prime_read_state,
+                                 feature_of=feature_state),
     ),
     PROVIDER_HBO: Provider(
         id=PROVIDER_HBO,
@@ -1238,6 +1281,8 @@ PROVIDERS: dict[str, Provider] = {
         controls_visible=_media_controls_visible,
         wait_controls_hidden=partial(_wait_controls_hidden, controls_visible=_media_controls_visible),
         ensure_playing=partial(_ensure_playing, reader=_media_read_state, feature_of=_media_feature_of),
+        set_playing_quiet=partial(_set_playing_quiet, reader=_media_read_state,
+                                 feature_of=_media_feature_of),
     ),
     PROVIDER_NETFLIX: Provider(
         id=PROVIDER_NETFLIX,
@@ -1269,6 +1314,8 @@ PROVIDERS: dict[str, Provider] = {
         # Netflix 的恢复实测要试很多次（控件收回时页面级 Space 被丢弃），预算沿用旧的 12 次
         ensure_playing=partial(_ensure_playing, reader=_media_read_state,
                                feature_of=_media_feature_of, attempts=NETFLIX_RESUME_ATTEMPTS),
+        set_playing_quiet=partial(_set_playing_quiet, reader=_media_read_state,
+                                 feature_of=_media_feature_of),
         no_trigger_error="manual_selection_required",
         selection_error="netflix_page_not_selected",
     ),
@@ -1310,6 +1357,8 @@ PROVIDERS: dict[str, Provider] = {
         wait_controls_hidden=partial(_wait_controls_hidden, controls_visible=_media_controls_visible),
         ensure_playing=partial(_ensure_playing, reader=_disneyplus_read_state,
                                feature_of=_media_feature_of),
+        set_playing_quiet=partial(_set_playing_quiet, reader=_disneyplus_read_state,
+                                 feature_of=_media_feature_of),
         # 位置是站点内部的内容时间，门控刷新 + 小幅倒退，不能按严格递增判推进
         stall_window_seconds=15.0,
         monotonic_position=False,

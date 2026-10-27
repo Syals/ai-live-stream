@@ -279,6 +279,73 @@ def deep_key(page: Page, key: str = " ", code: str = "Space") -> str | None:
         return None
 
 
+# 静默切换播放/暂停：调元素自己的 play()/pause()，**不产生任何输入事件**。
+# 控件的隐藏计时只被真实输入重置，所以这条路不会把进度条唤出来（原生 hover+Space
+# 一定会，见 AGENTS.md「消退等待又被恢复播放抹掉」）。
+MEDIA_SET_JS = r"""async ([want, minSeconds, size]) => {
+  // 遍历必须与 VIDEO_JS 同源（document + open shadow root），否则正片判据会对不上
+  const list = [];
+  const seenRoots = new Set();
+  const walk = (node) => {
+    for (const v of node.querySelectorAll('video, audio')) {
+      if (!list.includes(v)) list.push(v);
+    }
+    for (const el of node.querySelectorAll('*')) {
+      if (el.shadowRoot && !seenRoots.has(el.shadowRoot)) {
+        seenRoots.add(el.shadowRoot);
+        walk(el.shadowRoot);
+      }
+    }
+  };
+  walk(document);
+  const dur = (v) => (v.duration && isFinite(v.duration) ? v.duration : 0);
+  let pool = list.filter((v) => dur(v) > minSeconds);
+  if (!pool.length) pool = list.filter((v) => !v.muted && dur(v) > 0);
+  if (size) {
+    // MSE 流（Disney+）的 duration 是 Infinity，时长池全空：按画面尺寸钉住正片
+    const exact = list.filter((v) => `${v.clientWidth}x${v.clientHeight}` === size);
+    if (exact.length) pool = exact;
+  }
+  if (!pool.length) return {found: 0, applied: false, reason: 'no_media_element'};
+  const target = pool.reduce((a, b) => (dur(b) > dur(a) ? b : a));
+  const identity = `${target.clientWidth}x${target.clientHeight} dur=${dur(target)} `
+    + `muted=${target.muted} paused=${target.paused} ready=${target.readyState}`;
+  let error = null;
+  try {
+    if (want) { await target.play(); } else { target.pause(); }
+  } catch (e) { error = String((e && e.name) || e); }
+  return {found: pool.length, applied: error === null && target.paused === !want,
+          paused: target.paused, error: error, identity: identity};
+}"""
+
+
+def set_media_playing(page: Page, feature: dict[str, Any], want_playing: bool,
+                      min_seconds: float = FEATURE_MIN_SECONDS) -> dict[str, Any]:
+    """对已判定的正片元素调 play()/pause()（零输入事件）；只如实回报，不兜底。
+
+    元素自己承认（``paused`` 变成目标值）才算 ``applied=True``；``play()`` 被 autoplay
+    策略 reject 时把错误名带回去，不静默忽略。站点控制器是否跟随，由调用方用
+    provider 自己的读数复核（Disney+ 只能信 ``paused``，Netflix 还要重新缓冲）。
+    """
+    try:
+        frames = page.frames
+    except PlaywrightError as exc:
+        return {"applied": False, "reason": f"frames_unreadable:{exc.__class__.__name__}"}
+    index = feature.get("frame")
+    if not isinstance(index, int) or not 0 <= index < len(frames):
+        # Prime 的正片探针只扫主文档（pv_page.PROBE_JS），所以它没有 frame 字段
+        index = 0
+    try:
+        result = frames[index].evaluate(
+            MEDIA_SET_JS, [want_playing, min_seconds, feature.get("size")])
+    except PlaywrightError as exc:
+        return {"applied": False, "reason": f"evaluate_failed:{exc.__class__.__name__}",
+                "frame": index}
+    if not isinstance(result, dict):
+        return {"applied": False, "reason": "unexpected_result_type", "frame": index}
+    return {**result, "frame": index}
+
+
 def find_scrubber_deep(page: Page, player: dict[str, Any] | None = None) -> dict[str, Any]:
     """穿透 shadow root 找进度条，返回主页面坐标下的候选。
 

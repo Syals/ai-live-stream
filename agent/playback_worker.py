@@ -57,6 +57,7 @@ from win_fullscreen import (
     DISPLAY_TARGETS,
     chrome_windows,
     focus_unique_chrome_window,
+    measure_browser_fullscreen,
     position_unique_chrome_window,
     send_f11,
 )
@@ -75,30 +76,92 @@ STALL_SAMPLE_LIMIT = 3
 SEEK_SETTLE_MS = 5_000
 RECOVERY_RETRY_DELAYS_SECONDS = (5, 10, 20)
 WINDOW_METRICS_JS = """() => ({innerHeight: window.innerHeight, documentFullscreen: Boolean(document.fullscreenElement)})"""
+# 监控中发现全屏掉了以后，每个 tick 最多补按几次 F11。超出就不再尝试：人工主动退出
+# 全屏时，无限抢回来会把用户的窗口变成 Agent 的。上限只用来兜住真掉一次的情况。
+FULLSCREEN_RESTORE_MAX_ATTEMPTS = 3
 
 
-def enter_browser_fullscreen(page: Page) -> dict[str, Any]:
-    """对标题匹配的 Chrome 窗口发送 F11 进入全屏，并验证是否真的进入。
+def browser_fullscreen_state(page: Page) -> dict[str, Any]:
+    """只读判定页面所在浏览器窗口是否处于 F11 全屏（不夺前台、不发按键）。
 
-    以 innerHeight 增幅 >=60 且无 document.fullscreenElement 判定成功（F11 是
-    浏览器 UI 全屏，非 DOM 全屏）；窗口身份不唯一或验证异常时返回 entered=False
-    及原因，不抛异常，由调用方转成 fullscreen_failed。
+    窗口身份不唯一（标题变了、或有同名窗口）时返回 ``known=False``：读不到不等于
+    「全屏掉了」，不能据此按 F11（参见 F-probe-silent）。
     """
+    try:
+        expected_title = page.title()
+    except PlaywrightError:
+        return {"known": False, "reason": "page_unavailable"}
+    candidates = chrome_windows(expected_title)
+    if len(candidates) != 1:
+        return {"known": False, "reason": "window_identity",
+                "candidates": [item.to_dict() for item in candidates]}
+    try:
+        return {"known": True, **measure_browser_fullscreen(candidates[0].hwnd)}
+    except (OSError, RuntimeError) as exc:
+        return {"known": False, "reason": exc.__class__.__name__}
+
+
+def ensure_browser_fullscreen(page: Page) -> dict[str, Any]:
+    """把浏览器钉在 F11 全屏；**已经在全屏时零动作**（F11 是 toggle，再按一次会退出）。
+
+    验收沿用实测判据：client-area 高度增幅 >=60 且无 document.fullscreenElement
+    （F11 是浏览器 UI 全屏，非 DOM 全屏）。窗口身份不唯一、无法置前台或验证异常
+    都返回 ``entered=False`` 带原因，不抛异常，由调用方决定怎么处理。
+    """
+    state = browser_fullscreen_state(page)
+    if state.get("fullscreen"):
+        return {"entered": True, "already": True, "geometry": state}
     expected_title = page.title()
     page.bring_to_front()
     before = page.evaluate(WINDOW_METRICS_JS)
     candidates = chrome_windows(expected_title)
     target = focus_unique_chrome_window(expected_title)
     if target is None:
-        return {"entered": False, "reason": "window_identity", "candidates": [item.to_dict() for item in candidates]}
+        return {"entered": False, "reason": state.get("reason") or "window_identity",
+                "candidates": [item.to_dict() for item in candidates], "geometry": state}
     try:
         send_f11(target.hwnd)
         page.wait_for_timeout(1_500)
         after = page.evaluate(WINDOW_METRICS_JS)
         window = window_snapshot(target.hwnd)
+        geometry = measure_browser_fullscreen(target.hwnd)
     except (OSError, PlaywrightError, RuntimeError) as exc:
         return {"entered": False, "reason": exc.__class__.__name__}
-    return {"entered": window.foreground and after["innerHeight"] - before["innerHeight"] >= 60 and not after["documentFullscreen"], "before": before, "after": after, "window": window.to_dict()}
+    entered = bool(window.foreground and after["innerHeight"] - before["innerHeight"] >= 60
+                   and not after["documentFullscreen"])
+    return {"entered": entered, "already": False, "before": before, "after": after,
+            "window": window.to_dict(), "geometry": geometry}
+
+
+def ensure_browser_windowed(page: Page) -> dict[str, Any]:
+    """把浏览器退回窗口态；**已经不在全屏时零动作**（F11 是 toggle）。
+
+    验收是 `ensure_browser_fullscreen` 的反向：innerHeight 回落 >=60、窗口仍在前台，
+    且只读几何判据不再报全屏。
+    """
+    state = browser_fullscreen_state(page)
+    if state.get("known") and not state.get("fullscreen"):
+        return {"windowed": True, "already": True, "geometry": state}
+    expected_title = page.title()
+    page.bring_to_front()
+    before = page.evaluate(WINDOW_METRICS_JS)
+    candidates = chrome_windows(expected_title)
+    target = focus_unique_chrome_window(expected_title)
+    if target is None:
+        return {"windowed": False, "reason": state.get("reason") or "window_identity",
+                "candidates": [item.to_dict() for item in candidates], "geometry": state}
+    try:
+        send_f11(target.hwnd)
+        page.wait_for_timeout(1_500)
+        after = page.evaluate(WINDOW_METRICS_JS)
+        window = window_snapshot(target.hwnd)
+        geometry = measure_browser_fullscreen(target.hwnd)
+    except (OSError, PlaywrightError, RuntimeError) as exc:
+        return {"windowed": False, "reason": exc.__class__.__name__}
+    windowed = bool(window.foreground and before["innerHeight"] - after["innerHeight"] >= 60
+                    and not geometry["fullscreen"])
+    return {"windowed": windowed, "already": False, "before": before, "after": after,
+            "window": window.to_dict(), "geometry": geometry}
 MessageListener = Callable[[dict[str, Any]], None]
 
 
@@ -142,6 +205,13 @@ def utc_now() -> str:
 class PlaybackWorker:
     """拥有唯一 Playwright context 的常驻浏览器自动化 Worker。"""
 
+    # 会话级全屏状态：类属性兼容测试里绕过 __init__ 的 __new__ 构造。
+    fullscreen_requested: bool = False
+    fullscreen: dict[str, Any] | None = None
+    fullscreen_restore_attempts: int = 0
+    # 上一条非阻断性页面文案（只在文案变化时发 content_notice，避免每拍刷事件）
+    last_content_notice: str | None = None
+
     def __init__(
         self,
         stdout: TextIO | None,
@@ -165,6 +235,10 @@ class PlaybackWorker:
         self.launch_mode: str | None = None
         self.display_target: str | None = None
         self.window_placement: dict[str, Any] | None = None
+        # 会话级全屏意图：开着它 monitor/start 不传 fullscreen 时继承，恢复链路也不会丢
+        self.fullscreen_requested = False
+        self.fullscreen: dict[str, Any] | None = None
+        self.fullscreen_restore_attempts = 0
         self.provider: Provider = get_provider(DEFAULT_PROVIDER)
         self.session_id: str | None = None
         self.state = WorkerState.IDLE
@@ -327,6 +401,8 @@ class PlaybackWorker:
             "monitoring": self.monitoring,
             "pages": self._page_list(),
             "window_placement": self.window_placement,
+            "fullscreen_requested": self.fullscreen_requested,
+            "fullscreen": self.fullscreen,
             "viewing_profile": viewing_profile(self.context) if self.context else None,
         }
 
@@ -379,6 +455,10 @@ class PlaybackWorker:
         self.launch_mode = None
         self.display_target = None
         self.window_placement = None
+        self.fullscreen_requested = False
+        self.fullscreen = None
+        self.fullscreen_restore_attempts = 0
+        self.last_content_notice = None
         self.provider = get_provider(DEFAULT_PROVIDER)
         self.target_url = None
         self.detail_url = None
@@ -432,6 +512,10 @@ class PlaybackWorker:
                 "display_target must select either the primary or secondary display.",
                 {"choices": list(DISPLAY_TARGETS)},
             )
+        fullscreen = params.get("fullscreen", False)
+        if not isinstance(fullscreen, bool):
+            raise CommandError("invalid_fullscreen", "fullscreen must be a boolean.")
+        fullscreen_result: dict[str, Any] | None = None
         # 默认窗口模式按 provider 取：aws 保持历史的 app，hbo 只有 web。
         # 否则 hbo 调用方不传 launch_mode 会拿到一个「app 不被支持」的误导性错误。
         requested_mode = params.get("launch_mode")
@@ -495,6 +579,16 @@ class PlaybackWorker:
                     f"Could not verify the browser window on the {display_target} display.",
                     placement,
                 )
+            if fullscreen:
+                # 窗口刚落位就紧跟 F11：人工选片阶段也应在全屏窗口里进行，而这个会话级
+                # 意图会被 monitor/start 继承，调用方不需要再传一次。
+                fullscreen_result = ensure_browser_fullscreen(page)
+                if not fullscreen_result["entered"]:
+                    raise CommandError(
+                        "fullscreen_failed",
+                        "Could not enter browser F11 fullscreen.",
+                        fullscreen_result,
+                    )
             self._wait_page_ready(page, provider)
         except Exception:
             context.close()
@@ -506,6 +600,9 @@ class PlaybackWorker:
         self.launch_mode = launch_mode
         self.display_target = display_target
         self.window_placement = placement
+        self.fullscreen_requested = fullscreen
+        self.fullscreen = fullscreen_result
+        self.fullscreen_restore_attempts = 0
         self.provider = provider
         self.session_id = f"{provider.id}-{uuid4()}"
         self.state = WorkerState.BROWSER_OPEN
@@ -646,16 +743,15 @@ class PlaybackWorker:
             # 宿主 pause（录制分段边界）留下的暂停态：机械性解除暂停（先读后按，
             # 禁盲 toggle）。这不是「续播位置」语义：from_start 随后会把位置砸回 0；
             # start_mode=resume 时它恰好就是站点原生续播。
-            with self.automation_log_to_stderr():
-                resumed = provider.ensure_playing(page)
-            if not resumed:
+            control = self._set_playback_state(page, True)
+            if not control["ok"]:
                 self.state = WorkerState.BROWSER_OPEN
                 raise CommandError(
                     "resume_paused_failed",
                     "The feature player stayed paused after the resume attempt.",
                     {"provider": provider.id, "feature_player": feature},
                 )
-            return {"action": "resume_paused_playback"}
+            return {"action": "resume_paused_playback", "control": control}
         if not provider.auto_play:
             # 该站点当前走人工点播放（HBO）：不碰页面，只确认正片真在推进。
             # 注意不能说「没有播放入口」——HBO 详情页有稳定的 [data-testid=play_button]，
@@ -721,9 +817,15 @@ class PlaybackWorker:
             raise CommandError(
                 "invalid_start_mode", "start_mode must be resume or from_start."
             )
-        fullscreen = params.get("fullscreen", False)
-        if not isinstance(fullscreen, bool):
+        # fullscreen 省略 = 继承会话意图（POST /v1/sessions 传过 true，或上一轮 monitor/start
+        # 传过）。恢复链路（recovery_agent 只传 start_mode）因此不会把全屏弄丢。
+        fullscreen_param = params.get("fullscreen")
+        if fullscreen_param is None:
+            fullscreen = self.fullscreen_requested
+        elif not isinstance(fullscreen_param, bool):
             raise CommandError("invalid_fullscreen", "fullscreen must be a boolean.")
+        else:
+            fullscreen = fullscreen_param
         interval = params.get("sample_interval_seconds", DEFAULT_SAMPLE_INTERVAL_SECONDS)
         if isinstance(interval, bool) or not isinstance(interval, (int, float)):
             raise CommandError("invalid_interval", "sample_interval_seconds must be a number.")
@@ -736,6 +838,13 @@ class PlaybackWorker:
                 "invalid_interval",
                 f"sample_interval_seconds must be within {MIN_SAMPLE_INTERVAL_SECONDS}-{MAX_SAMPLE_INTERVAL_SECONDS}.",
             )
+        # 定档会话意图必须排在全部参数校验之后：请求被拒时不得留下副作用。
+        self.fullscreen_requested = fullscreen
+        # fullscreen=false 只清除全屏记录，不会主动发 F11 把已经全屏的窗口退回去：
+        # 本服务只负责“要全屏时保证全屏”，退出全屏归宿主/人工。
+        if not fullscreen:
+            self.fullscreen = None
+            self.fullscreen_restore_attempts = 0
 
         saved_target = self.recovery_store.recovery_target(
             provider=self.provider.id,
@@ -761,6 +870,10 @@ class PlaybackWorker:
                 placement,
             )
         self.window_placement = placement
+        if fullscreen:
+            # 窗口刚被挪动就紧跟 F11：position_window_on_monitor 会 SetWindowPos 到工作区，
+            # 而原先 F11 排在起播确认与 seek 之后，中间几十秒都是非全屏状态。
+            self._ensure_fullscreen(page)
         self.page = page
         self._attach_network_observers(page)
         selected_detail_url = safe_url(page.url)
@@ -800,14 +913,17 @@ class PlaybackWorker:
                                             "paused_before_wait": settle["paused_before_wait"],
                                             "controls_hidden": settle["controls_hidden"],
                                             "controls_fade_seconds": settle["controls_fade_seconds"],
-                                            "resumed": settle["resumed"]}}
+                                            "pause_mechanism": settle["pause_mechanism"],
+                                            "resumed": settle["resumed"],
+                                            "resume_mechanism": settle["resume_mechanism"],
+                                            "resume_fallback_reason": settle["resume_fallback_reason"]}}
             else:
                 action = {**action, "start_mode": start_mode}
             if fullscreen:
-                fullscreen_result = enter_browser_fullscreen(page)
-                if not fullscreen_result["entered"]:
-                    raise CommandError("fullscreen_failed", "Could not enter browser F11 fullscreen.", fullscreen_result)
-                started = self._wait_for_advance(page, attempts=3)
+                fullscreen_result = self._ensure_fullscreen(page)
+                if not fullscreen_result.get("already"):
+                    # 真按了一次 F11 才重新确认推进；已在全屏时零动作也零等待
+                    started = self._wait_for_advance(page, attempts=3)
                 action = {**action, "fullscreen": fullscreen_result}
         except OperationCancelled:
             self.state = WorkerState.BROWSER_OPEN
@@ -854,11 +970,14 @@ class PlaybackWorker:
     def _settle_after_seek(self, page: Page, seek_result: dict[str, Any]) -> dict[str, Any]:
         """回到开头后的收敛序列：暂停 → 读落点 → 等进度栏消退 → 恢复播放。
 
-        顺序不可换：暂停态位置冻结，落点读数才等于真实落点；而只有暂停且指针不动时
-        站点才会自动收起进度栏（任何真实位移都会把隐藏计时重置）。
+        顺序不可换：暂停态位置冻结，落点读数才等于真实落点；而指针不动时站点才会自动
+        收起进度栏（任何真实位移都会把隐藏计时重置）。
+
+        暂停与恢复都先试站点自己的媒体接口（零输入事件）：走原生按键的话，这里的
+        「等消退」必然被下一次唤出抹掉（实测过）。
         """
-        with self.automation_log_to_stderr():
-            paused_before_wait = self.provider.ensure_paused(page)
+        pause_state = self._set_playback_state(page, False)
+        paused_before_wait = pause_state["ok"]
         page.wait_for_timeout(SEEK_SETTLE_MS)
         seeked_at = time.monotonic()
         after_seek = self.provider.read_state(page)
@@ -889,13 +1008,70 @@ class PlaybackWorker:
         if not controls_hidden:
             self.log(f"playback controls did not fade within "
                      f"{CONTROLS_FADE_TIMEOUT_SECONDS}s; resuming playback anyway")
-        with self.automation_log_to_stderr():
-            resumed = self.provider.ensure_playing(page)
+        resume_state = self._set_playback_state(page, True)
         return {"after_seek": after_seek, "after_seek_position": after_seek_position,
                 "paused_before_wait": paused_before_wait,
+                "pause_mechanism": pause_state["mechanism"],
                 "controls_hidden": controls_hidden,
                 "controls_fade_seconds": controls_fade_seconds,
-                "resumed": resumed}
+                "resumed": resume_state["ok"],
+                "resume_mechanism": resume_state["mechanism"],
+                "resume_fallback_reason": resume_state.get("quiet_reason")}
+
+    def _set_playback_state(self, page: Page, want_playing: bool) -> dict[str, Any]:
+        """切换播放/暂停：先试站点自己的媒体接口（零输入事件），失败才退回原生按键。
+
+        退回必须保留：``play()`` 可能被 autoplay 策略 reject，站点控制器也可能不跟随元素
+        状态（都未取证）。但原生按键一定会唤出进度条，所以退回时必须把静默失败的原因
+        带进证据，调用方才能分清“静默成功”与“静默不可用”。
+        """
+        quiet = self.provider.set_playing_quiet(page, want_playing)
+        if quiet.get("ok"):
+            return quiet
+        with self.automation_log_to_stderr():
+            if want_playing:
+                ok = self.provider.ensure_playing(page)
+            else:
+                ok = self.provider.ensure_paused(page)
+        return {"ok": ok, "mechanism": "native_key", "quiet_reason": quiet.get("reason"),
+                "quiet": quiet}
+
+    def _ensure_fullscreen(self, page: Page) -> dict[str, Any]:
+        """确保浏览器级全屏并把结果记进会话状态；失败转 fullscreen_failed 交调用方。"""
+        result = ensure_browser_fullscreen(page)
+        if not result["entered"]:
+            raise CommandError("fullscreen_failed", "Could not enter browser F11 fullscreen.", result)
+        self.fullscreen = result
+        self.fullscreen_restore_attempts = 0
+        return result
+
+    def _maintain_fullscreen(self, page: Page) -> None:
+        """监控期间维持全屏：掉了就有限次补按 F11，**不升级成播放中断**。
+
+        全屏是观感/录制质量，不是播放故障；``_escalate`` 会真关掉监控并把生命周期交给
+        恢复流程，代价远大于补一下按键。补按次数耗尽后不再按键（否则人工退出全屏会被
+        无休止地抢回来），只发一次 fullscreen_unrecoverable 把事实交给调用方。
+        """
+        state = browser_fullscreen_state(page)
+        if state.get("fullscreen"):
+            self.fullscreen_restore_attempts = 0
+            return
+        if not state.get("known"):
+            return
+        if self.fullscreen_restore_attempts >= FULLSCREEN_RESTORE_MAX_ATTEMPTS:
+            return
+        self.fullscreen_restore_attempts += 1
+        try:
+            result = ensure_browser_fullscreen(page)
+        except (PlaywrightError, OSError, RuntimeError) as exc:
+            result = {"entered": False, "reason": exc.__class__.__name__}
+        self.fullscreen = result
+        self.event("fullscreen_restore", ok=bool(result.get("entered")),
+                   attempt=self.fullscreen_restore_attempts, geometry=state, result=result)
+        if (not result.get("entered")
+                and self.fullscreen_restore_attempts >= FULLSCREEN_RESTORE_MAX_ATTEMPTS):
+            self.event("fullscreen_unrecoverable",
+                       attempts=self.fullscreen_restore_attempts, last=result)
 
     def _attach_network_observers(self, page: Page) -> None:
         """记录真实 HTTP 失败；仅媒体相关失败可直接判为播放网络中断。"""
@@ -1058,6 +1234,7 @@ class PlaybackWorker:
             return
 
         snapshot = provider.read_state(page)
+        content_error: str | None = None
         if self._has_media_network_failure():
             self._emit_observation("playback_heartbeat", snapshot, "network_http_error")
             self._escalate("network_http_error", snapshot)
@@ -1067,7 +1244,8 @@ class PlaybackWorker:
             self._emit_observation("playback_heartbeat", None, "page_navigating")
         else:
             feature = provider.feature_state(snapshot)
-            if provider.content_error(snapshot):
+            content_error = provider.content_error(snapshot)
+            if content_error and self._content_error_blocks_playback(snapshot, feature):
                 self._emit_observation("playback_heartbeat", snapshot, "player_message")
                 self._escalate("content_or_player_error", snapshot)
                 return
@@ -1161,7 +1339,42 @@ class PlaybackWorker:
         ):
             self._escalate("playback_stalled", snapshot)
             return
+        if self.fullscreen_requested:
+            self._maintain_fullscreen(page)
+        if content_error:
+            self._record_content_notice(snapshot, content_error)
         self.next_sample_at = time.monotonic() + self.sample_interval_seconds
+
+    def _content_error_blocks_playback(self, snapshot: dict[str, Any] | None,
+                                       feature: dict[str, Any] | None) -> bool:
+        """页面文案命中「不可用」类判据时，播放侧是否真的不能播。
+
+        光有文案不够：`media_probe` 与 `pv_page` 的 errorText 正则把
+        `no disponible|not available|try again|problem|unavailable` 一网打尽，而 Prime
+        拖动回开头后弹的「Subtítulos no disponibles」止于字幕，正片照常推进
+        （`tools/probe_toast_window.py` 采样 20 次 content_error 全程为 None，
+        是否命中取决于时序）。
+        真不可播的签名是播放器不见了 / 媒体错误 / 正片被收起 / 单调站点 readyState 起不来；
+        位置不动的兜底仍由停滞时间窗负责，不在这里另造一套。
+        """
+        if feature is None or self.provider.player_error(snapshot):
+            return True
+        if feature.get("size") == "0x0":
+            return True
+        # Disney+ 在播时 readyState 实测只有 {0,1}，这条判据只对单调站点生效
+        return self.provider.monotonic_position and (feature.get("ready") or 0) < 2
+
+    def _record_content_notice(self, snapshot: dict[str, Any] | None, message: str) -> None:
+        """非阻断性页面提示：只说一次，不停监控也不升级。
+
+        文案本来就在 heartbeat 的 snapshot 里（`player_message`/`contentError`），这里只负责
+        「不影响播放但宿主应该知道」的信号；按变化发事件是为了避免每拍刷。"""
+        if message != self.last_content_notice:
+            feature = self.provider.feature_state(snapshot)
+            self.event("content_notice", message=message,
+                       paused=None if feature is None else feature.get("paused"),
+                       position_seconds=self.provider.time_of(snapshot))
+        self.last_content_notice = message
 
     def get_browser_state(self, params: dict[str, Any]) -> dict[str, Any]:
         """返回当前会话快照；session_id 不匹配或未开浏览器时抛 CommandError。"""
@@ -1192,15 +1405,22 @@ class PlaybackWorker:
     def seek_to_start(self, params: dict[str, Any]) -> dict[str, Any]:
         """把正片回到开头。两站机制不同，均封在 provider.seek_to_start。
 
-        **必须重置 ``last_position``/``stall_samples``**：监控判推进靠
+        **必须重置 ``last_position``/``stall_samples``/``last_advance_at``**：监控判推进靠
         ``position > last_position + 0.1``，而 seek 后位置从（比如）600 秒跌到 0，
         若不重置基线会把“成功回到开头”当成停滞，连打 STALL_SAMPLE_LIMIT 次后
-        ``_escalate`` 停掉监控。
+        ``_escalate`` 停掉监控。停滞时间窗同理：不等基线一起重置，消退等待那几秒会被
+        算成「很久没推进」。
+
+        ``wait_controls``（默认 true）：seek 本身必然唤出进度条（拖动与点按钮都是真实
+        输入），不等就是一直挂在画面上。传 false 可立即返回（宿主自己掌控时延）。
         """
         self._require_context()
         requested_session = params.get("session_id")
         if requested_session and requested_session != self.session_id:
             raise CommandError("unknown_session", "session_id does not match the active browser session.")
+        wait_controls = params.get("wait_controls", True)
+        if not isinstance(wait_controls, bool):
+            raise CommandError("invalid_wait_controls", "wait_controls must be a boolean.")
         page = self.page
         if page is None or page.is_closed():
             raise CommandError("page_not_available", "No active browser page is available.")
@@ -1236,8 +1456,18 @@ class PlaybackWorker:
         if landed:
             self.last_position = after_t
             self.stall_samples = 0
+            self.last_advance_at = time.monotonic()
+        controls_hidden: bool | None = None
+        controls_fade_seconds: float | None = None
+        if landed and wait_controls:
+            # 纯 DOM 轮询（零输入），典型 3.4s、上限 CONTROLS_FADE_TIMEOUT_SECONDS；
+            # 没等到只记录不报错：控件没消退不该把「已回到开头」变成失败。
+            fade_started_at = time.monotonic()
+            controls_hidden = provider.wait_controls_hidden(page)
+            controls_fade_seconds = round(time.monotonic() - fade_started_at, 2)
         self.event("seek_to_start", before_t=before_t, after_t=after_t,
-                   landed_at_start=landed, mechanism=result.get("mechanism"))
+                   landed_at_start=landed, mechanism=result.get("mechanism"),
+                   controls_hidden=controls_hidden)
         action_ok = bool(result.get("ok"))
         return {
             **self._browser_data(),
@@ -1250,8 +1480,46 @@ class PlaybackWorker:
             "before_t": before_t,
             "after_t": after_t,
             "duration": before_duration,
+            # null = 没等（wait_controls=false 或没落在开头），不是「已消退」
+            "controls_hidden": controls_hidden,
+            "controls_fade_seconds": controls_fade_seconds,
             "detail": result,
         }
+
+    def set_fullscreen(self, params: dict[str, Any]) -> dict[str, Any]:
+        """显式切换浏览器级全屏（幂等）：true 保证进入，false 保证退出。
+
+        `monitor/start` 的 `fullscreen=false` 只清除意图、**不会**退全屏（不能让一次普通
+        start 把用户的窗口状态改掉），所以收窗必须由这条显式命令发起。会话意图随之定档：
+        退全屏后 `monitor_tick` 不再补按 F11。
+        """
+        self._require_context()
+        requested_session = params.get("session_id")
+        if requested_session and requested_session != self.session_id:
+            raise CommandError("unknown_session", "session_id does not match the active browser session.")
+        wanted = params.get("fullscreen")
+        if not isinstance(wanted, bool):
+            raise CommandError("invalid_fullscreen", "fullscreen must be a boolean.")
+        page = self.page
+        if page is None or page.is_closed():
+            raise CommandError("page_not_available", "No active browser page is available.")
+        with self.automation_log_to_stderr():
+            result = (ensure_browser_fullscreen(page) if wanted
+                      else ensure_browser_windowed(page))
+        achieved = bool(result.get("entered") if wanted else result.get("windowed"))
+        if not achieved:
+            raise CommandError(
+                "fullscreen_failed" if wanted else "unfullscreen_failed",
+                "Could not enter browser F11 fullscreen." if wanted
+                else "Could not leave browser F11 fullscreen.",
+                result,
+            )
+        self.fullscreen_requested = wanted
+        self.fullscreen_restore_attempts = 0
+        self.fullscreen = result if wanted else None
+        self.event("fullscreen_changed", fullscreen=wanted, already=bool(result.get("already")),
+                   geometry=result.get("geometry"))
+        return {**self._browser_data(), "fullscreen": result}
 
     def pause_playback(self, params: dict[str, Any]) -> dict[str, Any]:
         """暂停正片并结束本轮监控生命周期（宿主录制任务的收口动作）。
@@ -1278,13 +1546,14 @@ class PlaybackWorker:
                 {"provider": provider.id, "status": (before or {}).get("status")},
             )
         before_paused = bool(before_feature.get("paused"))
-        with self.automation_log_to_stderr():
-            after_paused = provider.ensure_paused(page)
+        pause_state = self._set_playback_state(page, False)
+        after_paused = pause_state["ok"]
         if not after_paused:
             raise CommandError(
                 "pause_not_confirmed",
                 "The feature player did not confirm paused after the pause action.",
-                {"before_paused": before_paused, "after_paused": after_paused},
+                {"before_paused": before_paused, "after_paused": after_paused,
+                 "mechanism": pause_state["mechanism"]},
             )
         paused_state = provider.read_state(page)
         position_seconds = provider.time_of(paused_state)
@@ -1374,6 +1643,7 @@ class PlaybackWorker:
                 "start_playback_monitor": lambda: self.start_playback_monitor(params),
                 "get_playback_state": lambda: self.get_playback_state(params),
                 "seek_to_start": lambda: self.seek_to_start(params),
+                "set_fullscreen": lambda: self.set_fullscreen(params),
                 "pause_playback": lambda: self.pause_playback(params),
                 "stop_monitor": lambda: self.stop_monitor(params),
                 "close_browser": lambda: self.close_browser(params),

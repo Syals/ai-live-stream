@@ -85,7 +85,7 @@ def main() -> int:
     parser.add_argument("--browser", default=None,
                         help="web 窗口的浏览器；省略则跟 provider 的首选（disneyplus=chrome）")
     parser.add_argument("--fullscreen", action="store_true",
-                        help="monitor/start 带 fullscreen=true（原生 F11）")
+                        help="开窗时就进原生 F11，并让 monitor/start 带着 fullscreen=true")
     parser.add_argument("--sample-interval", type=float, default=5.0)
     args = parser.parse_args()
 
@@ -96,6 +96,9 @@ def main() -> int:
     print(f"[INFO] callback on {callback_url}")
 
     body = {"provider": args.provider, "callback_url": callback_url}
+    # 开窗就全屏：人工选片阶段也应在全屏窗口里，而且这正是“归位后紧跟 F11”那条路径的取证入口。
+    if args.fullscreen:
+        body["fullscreen"] = True
     if args.url:
         body["url"] = args.url
     if args.browser:

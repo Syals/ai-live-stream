@@ -103,6 +103,8 @@ user32.SetWindowPos.argtypes = [
     ctypes.c_int, ctypes.c_int, wintypes.UINT,
 ]
 user32.SetWindowPos.restype = wintypes.BOOL
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetClientRect.restype = wintypes.BOOL
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
 user32.IsIconic.argtypes = [wintypes.HWND]
@@ -236,6 +238,40 @@ def monitor_for_window(hwnd: int) -> MonitorSnapshot:
     if not monitor:
         raise ctypes.WinError(ctypes.get_last_error())
     return _monitor_snapshot(monitor)
+
+
+# F11 全屏判据的容差（设备像素）。上界必须小于 Chrome 标题栏高度（100% 缩放下约
+# 31px），否则 launch_mode=app 的无标签栏窗口在「最大化 + 任务栏自动隐藏」时会被
+# 误判成全屏；下界只需吸收 DPI 缩放取整。要收紧就改成比对进入全屏时记录的矩形。
+FULLSCREEN_CLIENT_TOLERANCE_PX = 16
+
+
+def client_size(hwnd: int) -> tuple[int, int]:
+    """返回窗口客户区尺寸（设备像素）；GetClientRect 失败抛 WinError。"""
+    rect = wintypes.RECT()
+    if not user32.GetClientRect(_hwnd_value(hwnd), ctypes.byref(rect)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return rect.right - rect.left, rect.bottom - rect.top
+
+
+def measure_browser_fullscreen(hwnd: int) -> dict:
+    """只读判定窗口是否已处于浏览器级 F11 全屏（不发按键、不夺前台）。
+
+    判据是「客户区高度 >= 所属显示器高度 - 容差」：F11 全屏是无边框铺满整块屏，
+    而窗口态/最大化都要让出标题栏与标签栏（实测 1920x1080 上正片 client-area
+    771/808 对全屏 1080，缺口 270-310 像素），两个状态在几何上相距很远。
+    """
+    monitor = monitor_for_window(hwnd)
+    width, height = client_size(hwnd)
+    monitor_height = monitor.rect[3] - monitor.rect[1]
+    return {
+        "hwnd": _hwnd_value(hwnd),
+        "fullscreen": height >= monitor_height - FULLSCREEN_CLIENT_TOLERANCE_PX,
+        "client_width": width,
+        "client_height": height,
+        "monitor_height": monitor_height,
+        "monitor": monitor.to_dict(),
+    }
 
 
 def enumerate_monitors() -> list[MonitorSnapshot]:

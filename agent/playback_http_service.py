@@ -334,7 +334,7 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         """路由 POST：/v1/debug、/v1/sessions（开会话）、monitor/start|stop、
-        seek-to-start、pause、/v1/shutdown。
+        seek-to-start、fullscreen、pause、/v1/shutdown。
 
         monitor/start 在 Agent 忙碌时返回 409 agent_owns_recovery；Agent 模式下
         monitor/stop 与 pause 会先取消该会话的 Agent 任务再执行（二者都是
@@ -387,10 +387,20 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
                 return
         if len(segments) == 4 and segments[:2] == ["v1", "sessions"] \
                 and segments[3] == "seek-to-start":
-            # 拖动/重播需要按住鼠标多步移动，超时预算比控制命令宽
+            # 拖动/重播需要按住鼠标多步移动，超时预算比控制命令宽；默认还要再等
+            # 进度栏自然消退（典型 3.4s，上限 10s），所以比原来的 30s 再留余量
             self._send_core_response(
                 self.application.command(
-                    "seek_to_start", {**body, "session_id": segments[2]}, timeout_seconds=30
+                    "seek_to_start", {**body, "session_id": segments[2]}, timeout_seconds=45
+                )
+            )
+            return
+        if len(segments) == 4 and segments[:2] == ["v1", "sessions"] \
+                and segments[3] == "fullscreen":
+            # 幂等的进入/退出浏览器级全屏：F11 只按一次并按几何验收
+            self._send_core_response(
+                self.application.command(
+                    "set_fullscreen", {**body, "session_id": segments[2]}, timeout_seconds=20
                 )
             )
             return
