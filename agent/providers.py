@@ -45,6 +45,7 @@ from netflix_episodes import watch_id as netflix_watch_id
 from playback_errors import CommandError
 from playback_recovery import safe_url
 from playwright.sync_api import Error as PlaywrightError
+from win_fullscreen import focus_unique_chrome_window
 from pv_episodes import advance_episode as advance_prime_episode
 from pv_episodes import canonical_entry_url, confirm_swapped_episode
 from pv_episodes import entry_detail_id as prime_entry_detail_id
@@ -57,13 +58,6 @@ from pv_page import (
     signed_out,
 )
 from pv_page import feature_time as prime_feature_time
-from win_fullscreen import (
-    chrome_windows,
-    client_origin_on_screen,
-    client_size,
-    focus_unique_chrome_window,
-    send_click,
-)
 
 PROVIDER_AWS = "aws"
 PROVIDER_HBO = "hbo"
@@ -733,12 +727,13 @@ NETFLIX_FULLSCREEN_SETTLE_MS = 800
 NETFLIX_FULLSCREEN_WAIT_POLL_MS = 400
 
 # **优先走元素接口，不碰鼠标**（tools/probe_netflix_fullscreen_inject.py 实机）：
-#   ``[data-uia=watch-video].requestFullscreen()`` 经 ``page.evaluate`` 调用就能生效，
-#   代价是它需要 transient user activation——**只要之前有过真实输入**（生产顺序里紧跟在
-#   F11 之后，SendInput 的真实按键算一次用户手势，窗口约 5 秒）就能 ``resolved``；
-#   没有任何真实输入时会抛 ``TypeError: not granted``（同一页面、同一元素的对照实测）。
-#   所以：先试元素接口（屏幕上不出现鼠标），被拒才退回真实鼠标点击。
-# ``exitFullscreen`` 不需要用户手势，退出永远走元素接口。
+#   ``[data-uia=watch-video].requestFullscreen()`` 经 ``page.evaluate`` 调用就能生效；
+#   被拒报 ``TypeError: not granted``。**根因不是 activation 过期而是窗口不在前台**
+#   （2026-11-15 实机，tools/probe_netflix_first_inject.py）：宿主点自己 UI 触发
+#   monitor/start 时焦点已切走 → 同一调用被拒；仅把窗口切回前台（SetForegroundWindow，
+#   零键盘零鼠标）后同一调用立即成功，且当时 activation 已静置 45 秒仍有效
+#   （旧验收 75 秒也成）。所以调接口前先 ``focus_unique_chrome_window``。
+# ``exitFullscreen`` 不需要手势/前台，退出永远走元素接口。
 NETFLIX_FULLSCREEN_REQUEST_JS = r"""(async () => {
   const shell = document.querySelector('[data-uia="watch-video"]');
   if (!shell) return {resolved: false, error: 'element_not_found'};
@@ -806,39 +801,13 @@ def _netflix_fullscreen_state(page: Any, want: bool) -> dict[str, Any]:
 def _netflix_fullscreen_element(page: Any, want: bool) -> dict[str, Any]:
     """不碰鼠标的路线：进全屏调元素自己的 ``requestFullscreen``，退出调 ``exitFullscreen``。
 
-    返回值只报事实（``resolved`` / ``error``），不抛异常：被拒（``not granted``）是正常的
-    一条分支（当时没有真实输入），调用方据此退回真实鼠标点击。
+    返回值只报事实（``resolved`` / ``error``），不抛异常；调用方报告失败，不使用鼠标兜底。
     """
     script = NETFLIX_FULLSCREEN_REQUEST_JS if want else NETFLIX_FULLSCREEN_RELEASE_JS
     try:
         return dict(page.evaluate(script) or {})
     except PlaywrightError as exc:
         return {"resolved": False, "error": f"evaluate_failed:{exc.__class__.__name__}"}
-
-
-def _netflix_click_on_page(page: Any, rect: dict[str, Any]) -> dict[str, Any]:
-    """用**真实**左键点击页面矩形的中心（CDP 点击没有用户手势，会被站点拒绝）。
-
-    页面坐标 → 窗口客户区坐标：``ClientToScreen(hwnd,0,0)`` 给的是标签栏顶部，
-    页面 viewport 还要再缩进 ``client_size - innerWidth/innerHeight``（实测窗口态
-    纵向 84px，F11 态 0）。绝不能改用 SendInput 的 0..65535 纯对坐标：实测请求
-    3614 会落到 1807。
-    """
-    x = rect["x"] + rect["w"] / 2
-    y = rect["y"] + rect["h"] / 2
-    target = focus_unique_chrome_window(page.title())
-    if target is None:
-        return {"ok": False, "reason": "window_identity",
-                "candidates": [item.to_dict() for item in chrome_windows(page.title())]}
-    dpr = float(page.evaluate("() => window.devicePixelRatio") or 1)
-    metrics = page.evaluate("() => ({w: window.innerWidth, h: window.innerHeight})")
-    client_w, client_h = client_size(target.hwnd)
-    origin = client_origin_on_screen(target.hwnd)
-    inset_x = client_w - int(metrics.get("w") or client_w)
-    inset_y = client_h - int(metrics.get("h") or client_h)
-    sent = send_click(target.hwnd, round(x * dpr) + inset_x, round(y * dpr) + inset_y)
-    return {"ok": True, "page": {"x": round(x), "y": round(y)}, "dpr": dpr,
-            "client_origin": list(origin), "inset": [inset_x, inset_y], **sent}
 
 
 def _netflix_fullscreen_matches(page: Any, want: bool,
@@ -866,27 +835,21 @@ def _netflix_player_shell_ready(page: Any) -> bool:
 
 
 def _netflix_player_fullscreen(page: Any, want: bool, wait_ms: int = 0) -> dict[str, Any]:
-    """Netflix 播放器层全屏（F11 之上的第二层）：**先试元素接口，不行才真实鼠标点击**。
+    """Netflix 播放器层全屏（F11 之上的第二层）：只使用元素接口，不移动或点击鼠标。
 
-    实测依据（``tools/probe_netflix_fullscreen_inject.py``，证据
-    ``shots/netflix-fullscreen-inject.json``）：
+    实测依据（``tools/probe_netflix_fullscreen_inject.py`` + ``probe_netflix_first_inject.py``）：
       - ``page.evaluate`` 调 ``[data-uia=watch-video].requestFullscreen()`` **能生效**
         （``resolved=true``，``document.fullscreenElement`` 变 ``div[data-uia=watch-video]``）
-        ——屏幕上不会出现鼠标；前提是**刚有过真实输入**（生产顺序里紧跟在 F11 之后）；
-      - 同一页面无真实输入时抛 ``TypeError: not granted``（对照实测），所以要有鼠标兜底；
-      - ``document.exitFullscreen()`` 不需要用户手势，**退出永远不碰鼠标**；
-      - CDP 合成点击（``page.mouse.click``）同样被拒，只能真实 ``SendInput``，
-        而真实点击会把指针挪到右下角、屏幕上出现鼠标——所以它只当最后手段；
+        ——屏幕上不会出现鼠标；
+      - 被拒报 ``TypeError: not granted`` 的根因是**窗口不在前台**（宿主点自己的 UI
+        触发 start 时焦点已切走），不是 activation 过期：实测静置 45 秒 activation
+        仍有效，而前台被切走后同一调用立即被拒；仅把窗口切回前台（零键盘零鼠标）
+        后同一调用立即成功。所以调接口前先 ``focus_unique_chrome_window``；
+      - ``document.exitFullscreen()`` 不需要手势/前台；
       - 成功判据是 ``document.fullscreenElement`` 非空（叠加在 F11 上同样成立）；
       - 页面上没有可见 video（首页/目录页）时不动作，返回 ``skipped``。
 
-    **抑制期间直接操作就行**：控件浮层被 ``opacity:0`` 抑制时按钮仍在 DOM 里、命中测试
-    也仍通（2026-11-14 实机：``ok=true`` 且 ``controls_opacity=0``），不需要先撤除抑制。
-
-    ``wait_ms``：等播放器壳出现的预算。**只在“刚有过真实输入”那几秒有意义**——
-    transient activation 约 5 秒，开窗时 F11 刚给过，所以开窗阶段要在这段窗口内把元素
-    接口调出去（没有播放器就轮询等一下，而不是直接 ``skipped``）；错过了窗口就只能
-    走鼠标兜底（实测过：静置后再进就报 ``not granted``）。
+    ``wait_ms``：等播放器壳出现的预算（开窗阶段用）。
 
     失败只如实回报（``ok=False`` + ``reason``），不抛异常：F11 已经铺满屏幕，
     这一步是叠加，不能把一轮录制判死。
@@ -925,57 +888,31 @@ def _netflix_player_fullscreen(page: Any, want: bool, wait_ms: int = 0) -> dict[
                 continue
             result.update({"ok": False, "skipped": "no_player_on_page"})
             return result
+        # 调接口前把浏览器窗口带回前台（SetForegroundWindow 窗口层操作，零键盘零鼠标）：
+        # 事故根因（2026-11-15）就是宿主触发 start 时焦点在自己 UI 上，浏览器不在前台
+        # → requestFullscreen 报 not granted。身份不唯一时 focus 返回 None，如实记下。
+        try:
+            prime = focus_unique_chrome_window(page.title())
+        except (OSError, RuntimeError, PlaywrightError) as exc:
+            prime = None
+            result["foreground_note"] = f"prime_failed:{exc.__class__.__name__}"
+        if prime is not None:
+            result["foreground_prime"] = {"hwnd": prime.hwnd, "title": prime.title}
+        elif "foreground_note" not in result:
+            result["foreground_note"] = "window_identity"
         element = _netflix_fullscreen_element(page, want)
         element["wanted"] = want
         result["element_calls"].append(element)
-        if element.get("resolved"):
-            page.wait_for_timeout(NETFLIX_FULLSCREEN_SETTLE_MS)
-            result["mechanism"] = "element_api"
-            if _netflix_fullscreen_matches(page, want, result):
-                result.update({"ok": True, "already": False, "reason": None})
-                return result
-            result["mouse_fallback_reason"] = "element_api_not_effective"
-        else:
-            result["mouse_fallback_reason"] = str(element.get("message") or element.get("error"))
-        # 退到真实鼠标：元素接口被拒（通常是“没有真实输入”，即没有 transient user
-        # activation）或调用了但没生效。代价是屏幕上会出现鼠标，所以它只是兜底。
-        try:
-            hover_visible_player(page, settle_ms=400)
-            state = _netflix_fullscreen_state(page, want)
-        except PlaywrightError as exc:
-            result["reason"] = f"evaluate_failed:{exc.__class__.__name__}"
-            continue
-        result["fullscreen"] = state.get("fullscreen")
-        result["controls_opacity"] = state.get("controls_opacity")
-        if (state.get("fullscreen") is not None) == want:
-            result.update({"ok": True, "already": True, "reason": None,
-                           "mechanism": "element_api"})
+        result["mechanism"] = "element_api"
+        if not element.get("resolved"):
+            result["reason"] = str(element.get("message") or element.get("error") or "element_api_failed")
             return result
-        button = state.get("button")
-        if not button:
-            result["reason"] = "button_not_visible"
-            continue
-        try:
-            clicked = _netflix_click_on_page(page, button["rect"])
-        except (PlaywrightError, OSError, RuntimeError) as exc:
-            result["reason"] = f"click_failed:{exc.__class__.__name__}"
-            continue
-        result["clicks"].append(clicked)
-        result["mechanism"] = "click"
-        if not clicked.get("ok"):
-            result["reason"] = str(clicked.get("reason") or "click_failed")
-            continue
         page.wait_for_timeout(NETFLIX_FULLSCREEN_SETTLE_MS)
-        try:
-            after = _netflix_fullscreen_state(page, want)
-        except PlaywrightError as exc:
-            result["reason"] = f"evaluate_failed:{exc.__class__.__name__}"
-            continue
-        result["fullscreen"] = after.get("fullscreen")
-        if (after.get("fullscreen") is not None) == want:
+        if _netflix_fullscreen_matches(page, want, result):
             result.update({"ok": True, "already": False, "reason": None})
             return result
-        result["reason"] = "not_effective"
+        result["reason"] = result.get("reason") or "element_api_not_effective"
+        return result
     return result
 
 
@@ -1151,7 +1088,7 @@ def _media_controls_visible(page: Any) -> bool:
 
 
 def _netflix_seek_to_start(page: Any, snapshot: dict[str, Any] | None) -> dict[str, Any]:
-    """Netflix 回开头：**先调站点播放器自己的 ``seek(0)``，不碰进度条**；不行才拖。
+    """Netflix 回开头：只调站点播放器自己的 ``seek(0)``，不回退拖动进度条。
 
     首选播放器对象（实测 ``tools/probe_netflix_player_seek.py``，证据
     ``shots/netflix-player-seek.json``）：``player.seek`` 存在（``seek.length=1``）、
@@ -1159,8 +1096,7 @@ def _netflix_seek_to_start(page: Any, snapshot: dict[str, Any] | None) -> dict[s
     它不依赖手柄位置、不需要唤出控件、也不需要 ``ArrowLeft`` 收尾——用户实际要求就是
     “回开头不要拖进度条”。
 
-    但它是站点内部 API（与 Disney+ 的 ``player_api`` 同构），不是原生输入，所以返回里
-    ``mechanism`` 必须区分，且它没生效时逐一回退到已经实机验证过的拖轨道路径。
+    它是站点内部 API，不是原生输入；失败时直接返回原因，不回退到拖轨道。
     """
     from media_probe import sample_time
 
@@ -1174,8 +1110,8 @@ def _netflix_seek_to_start(page: Any, snapshot: dict[str, Any] | None) -> dict[s
         return {"mechanism": "player_api", "ok": True, "reason": None,
                 "player_seek": api, "baseline": baseline,
                 "position": api.get("position"), "paused": _feature_paused(page)}
-    dragged = _netflix_drag_to_start(page, sample_time, baseline)
-    return {**dragged, "player_seek": api, "fallback_reason": api.get("reason")}
+    return {"mechanism": "player_api", "ok": False, "reason": api.get("reason"),
+            "player_seek": api, "baseline": baseline, "position": api.get("position")}
 
 
 def _netflix_player_seek_start(page: Any, sample_time: Any) -> dict[str, Any]:
@@ -1210,8 +1146,13 @@ def _netflix_player_seek_start(page: Any, sample_time: Any) -> dict[str, Any]:
         if position is not None and position <= NETFLIX_APPLIED_SECONDS:
             continue  # 下一轮会补一次 seek(0)（额度用完则只等落点）
         if attempt == 1 and _feature_paused(page):
-            # 站点在暂停态下可能不处理 seek：与拖动路径一样，先恢复播放再确认
-            result["resumed"] = _wait_for_netflix_playback(page)
+            control = _set_playing_quiet(page, True, reader=_media_read_state,
+                                         feature_of=_media_feature_of)
+            result["resume_state"] = control
+            result["resumed"] = bool(control.get("ok"))
+            if not control.get("ok"):
+                result["reason"] = "seek_resume_failed"
+                return result
             continue
         page.wait_for_timeout(NETFLIX_PLAYER_SEEK_POLL_MS)
     return result
@@ -1950,8 +1891,7 @@ PROVIDERS: dict[str, Provider] = {
         head_start_takeover=True,
         # 控件浮层视觉抑制（唯一授权的样式注入，见 ``_netflix_set_overlay_hidden``）
         set_overlay_hidden=_netflix_set_overlay_hidden,
-        # 播放器层全屏：F11 之后还点一次右下角全屏按钮（需真实鼠标输入，见
-        # ``_netflix_player_fullscreen``）——只有它会把播放器切成 DOM 全屏。
+        # 播放器 DOM 全屏只走元素接口，避免鼠标悬停误触速率控件。
         player_fullscreen=_netflix_player_fullscreen,
         player_shell_ready=_netflix_player_shell_ready,
         # 启动身份：/watch/<id> 即内容；不是 watch 页就拒绝启动（与 aws 同一道门）。

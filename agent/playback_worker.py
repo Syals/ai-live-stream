@@ -130,6 +130,15 @@ DEFAULT_SAMPLE_INTERVAL_SECONDS = 5.0
 MIN_SAMPLE_INTERVAL_SECONDS = 2.0
 MAX_SAMPLE_INTERVAL_SECONDS = 60.0
 STALL_SAMPLE_LIMIT = 3
+# 长暂停分级（2026-11 驱动）：旧实现把暂停当永久合法状态——停滞每拍清零、
+# ``playback_paused`` 只在进入暂停时发一条，于是「暂停 40 分钟」与「暂停 2 秒」
+# 在事件上完全同形（宿主漏掉那一条就永远看不到异常，而 ``monitor/start`` 再被
+# ``monitor_already_running`` 挡回）。60 秒起每满一分钟发一次
+# ``playback_paused_long``（带 ``paused_seconds``）；300 秒升级 ``paused_too_long``：
+# 写恢复目标（位置=冻结点）并停止采样，宿主按既有 stop→start 链路续播。
+# 门槛是**墙钟秒**，不是采样拍数（采样间隔可调 2-60 秒）。
+PAUSE_NOTICE_SECONDS = 60.0
+PAUSE_TOO_LONG_SECONDS = 300.0
 # 换集/换内容的阈值常量（片尾窗口/片头窗口/时长漂移/比值帽/回退门槛）已迁至
 # ``playback_transitions``（本文件顶部 re-export）；monitor_tick 的分类判定不再
 # 散装比对这些门槛，全部交给推导层。
@@ -360,6 +369,9 @@ class PlaybackWorker:
     fullscreen_restore_attempts: int = 0
     # 上一条非阻断性页面文案（只在文案变化时发 content_notice，避免每拍刷事件）
     last_content_notice: str | None = None
+    # 长暂停通知已发到第几分钟（0 = 本段暂停还没发过）：按分钟去重，
+    # 进入暂停后第一分钟发一条，之后每满一分钟再发一条。离开暂停时归零。
+    paused_notice_minute: int = 0
     # 片尾候选状态（仅 ``provider.end_candidate`` 站点）：类属性兼容测试里绕过
     # ``__init__`` 的 ``__new__`` 构造，与上面几个会话级字段同一做法。
     end_candidate: dict[str, Any] | None = None
@@ -1186,10 +1198,8 @@ class PlaybackWorker:
                     placement,
                 )
             if fullscreen:
-                # **先等播放器壳就绪，再按 F11**：F11 是真实输入，它给出的
-                # transient activation 只活约 5 秒，而元素接口（不碰鼠标的全屏路线）
-                # 必须在这段窗口内调出去。旧顺序把「等页面 ready」放在中间，实测
-                # 3 次里有 1-2 次窗口已过 → `not granted` → 退回会移动鼠标的真实点击。
+                # **先等播放器壳就绪，再按 F11**：F11 后立即调元素接口（窗口在前台是元素
+                # 接口成立的实测前提；拒绝的根因是窗口不在前台，不是 activation 过期）。
                 self._wait_player_shell(page, provider)
                 # 窗口刚落位就紧跟 F11：人工选片阶段也应在全屏窗口里进行，而这个会话级
                 # 意图会被 monitor/start 继承，调用方不需要再传一次。
@@ -1201,9 +1211,8 @@ class PlaybackWorker:
                         fullscreen_result,
                     )
                 # 播放器层全屏必须在**这里**做，不能等 _wait_page_ready 之后：那次等待是
-                # 「正片 ready」，实测要十几秒，而 F11 给的真实用户手势只活约 5 秒——
-                # 窗口一过，元素接口就报 not granted，只能退到会移动鼠标的真实点击
-                # （实测光标被挪到按钮中心）。目标页给播放器壳一点轮询预算，非目标页不等。
+                # 「正片 ready」，实测要十几秒；趁窗口刚在前台把元素接口调出去。
+                # 目标页给播放器壳一点轮询预算，非目标页不等。
                 opening_ready = provider.is_target_url(page.url) if page.url else False
                 opening_fullscreen = self._player_fullscreen(
                     page, provider, True,
@@ -1732,6 +1741,7 @@ class PlaybackWorker:
         self.started_episode_label = action.get("label")
         self.started_episode_entry_url = self._selection_anchor(selection)
         self.paused_head_samples = 0
+        self.paused_notice_minute = 0
         self.end_candidate = None
         self.end_candidate_exhausted = False
         self.last_duration = provider.duration_of(feature)
@@ -1786,13 +1796,14 @@ class PlaybackWorker:
         固定等 5 秒再读落点，还得用 ``SEEK_LANDING_TOLERANCE_SECONDS + elapsed``
         容差吸收那段漂移（Prime 实测过 2.62 秒的假失败）。先暂停则位置冻结，落点即时可读。
 
-        暂停失败**不**阻断：机制自己可能起播（HBO 的 ``restart_button`` 点一下就开始播、
-        Netflix 机制内主动恢复播放以确认 seek 已应用），那种情况由 ``_settle_after_seek``
-        按 ``paused`` 复查后补暂停。
+        Netflix 的静默暂停失败时停止；其他站点由收敛序列复查暂停状态。
         """
         if snapshot is None:
             snapshot = self.provider.read_state(page)
-        pause_state = self._set_playback_state(page, False)
+        pause_state = self._set_seek_playback_state(page, False)
+        if self.provider.id == "netflix" and not pause_state.get("ok"):
+            raise CommandError("seek_pause_failed", "Could not pause playback before seeking.",
+                               {"pause_state": pause_state})
         with self.automation_log_to_stderr():
             result = self.provider.seek_to_start(page, snapshot)
         return result, pause_state
@@ -1818,7 +1829,7 @@ class PlaybackWorker:
         """
         seeked_at = time.monotonic() if seeked_at is None else seeked_at
         if pause_state is None:
-            pause_state = self._set_playback_state(page, False)
+            pause_state = self._set_seek_playback_state(page, False)
         paused_before_wait = pause_state["ok"]
         page.wait_for_timeout(SEEK_SETTLE_MS)
         after_seek = self.provider.read_state(page)
@@ -1831,7 +1842,7 @@ class PlaybackWorker:
             pause_attempts += 1
             self.log(f"feature player was playing {SEEK_SETTLE_MS / 1000:.1f}s after the seek; "
                      f"re-pausing (attempt {pause_attempts}/{SEEK_PAUSE_CONFIRM_ATTEMPTS})")
-            pause_state = self._set_playback_state(page, False)
+            pause_state = self._set_seek_playback_state(page, False)
             page.wait_for_timeout(SEEK_PAUSE_CONFIRM_POLL_MS)
             after_seek = self.provider.read_state(page)
             after_seek_position = self.provider.time_of(after_seek)
@@ -1886,7 +1897,10 @@ class PlaybackWorker:
         if not controls_hidden:
             self.log(f"playback controls did not fade within "
                      f"{CONTROLS_FADE_TIMEOUT_SECONDS}s; resuming playback anyway")
-        resume_state = self._set_playback_state(page, True)
+        resume_state = self._set_seek_playback_state(page, True)
+        if self.provider.id == "netflix" and not resume_state.get("ok"):
+            raise CommandError("seek_resume_failed", "Could not resume playback after seeking.",
+                               {"resume_state": resume_state, "after_seek_position": after_seek_position})
         # 恢复本身就是最后一次状态变更：Netflix 实测「暂停→播放」的转换必然唤出进度条
         # （~2.2s 后自消，与输入方式无关，tools/probe_netflix_silent_resume.py 矩阵 m1-m12），
         # 所以恢复之后必须再等一次消退；其他站不唤出时这次等待瞬时返回（首拍即不可见）。
@@ -1920,6 +1934,11 @@ class PlaybackWorker:
                 "resume_fallback_reason": resume_state.get("quiet_reason"),
                 "resumed_controls_hidden": resumed_controls_hidden,
                 "resumed_controls_fade_seconds": resumed_controls_fade_seconds}
+
+    def _set_seek_playback_state(self, page: Page, want_playing: bool) -> dict[str, Any]:
+        if self.provider.id == "netflix":
+            return self.provider.set_playing_quiet(page, want_playing)
+        return self._set_playback_state(page, want_playing)
 
     def _set_playback_state(self, page: Page, want_playing: bool) -> dict[str, Any]:
         """切换播放/暂停：先试站点自己的媒体接口（零输入事件），失败才退回原生按键。
@@ -1972,9 +1991,9 @@ class PlaybackWorker:
     def _wait_player_shell(self, page: Page, provider: Provider) -> bool:
         """等播放器壳渲染完成（只读，不需要用户手势），最多 ``PLAYER_SHELL_WAIT_MS``。
 
-        为什么放在 F11 之前：F11 是真实输入，用户手势只活约 5 秒；把「等页面出现
-        播放器」的时间移到按键之前，元素接口才稳定地落在窗口内（不用退到会移动
-        鼠标的真实点击）。非目标页（首页/目录页）或没有该能力的 provider 直接返回。
+        放在 F11 之前：把「等页面出现播放器」的时间移到按键之前，调元素接口时
+        窗口才在前台（实测拒绝的根因是窗口不在前台，不是 activation 过期）。
+        非目标页或没有该能力的 provider 直接返回。
         """
         probe = getattr(provider, "player_shell_ready", None)
         if probe is None or page is None or page.is_closed():
@@ -2000,11 +2019,8 @@ class PlaybackWorker:
         """F11 之上的**播放器层**全屏（仅提供该能力的 provider，其他站零动作）。
 
         为什么要有这一层：F11 只隐藏浏览器 UI，``document.fullscreenElement`` 仍是 null；
-        netflix 还要进一层播放器 DOM 全屏。首选元素接口（不碰鼠标），被拒才真实点击。
-
-        ``wait_ms`` 只给**开窗阶段**用：真实 F11 刚给过 transient activation（约 5 秒），
-        元素接口必须在这段窗口内调出去，播放器还没渲染就轮询等一下——错过窗口就只能
-        走鼠标兜底（实测：静置后再进就报 ``not granted``）。
+        netflix 还要进一层播放器 DOM 全屏。只使用元素接口（provider 内部调接口前
+        先带回前台），不使用鼠标兜底。
 
         失败**不抛**：F11 已经把画面铺满，这层是叠加；失败就发
         ``player_fullscreen_failed`` 并把原结果带进元数据，绝不静默降级。
@@ -2524,9 +2540,14 @@ class PlaybackWorker:
             if self.last_observed_status != "paused":
                 self.event("playback_paused", snapshot=snapshot)
             self.last_observed_status = "paused"
+            if self._report_long_pause(snapshot,
+                                       derivation.evidence.get("paused_seconds")):
+                # 已升级为 paused_too_long：监控已停，本拍不再做全屏维护/排下一拍
+                return True
             return False
         if verdict in (VERDICT_SAME_PLAYING, VERDICT_SEEK_BACK, VERDICT_STALLED_WINDOW):
             self.record = derivation.record
+            self.paused_notice_minute = 0
             if verdict == VERDICT_STALLED_WINDOW:
                 self.last_observed_status = "stalled"
                 self._emit_observation("playback_heartbeat", snapshot, "not_advancing")
@@ -2535,6 +2556,37 @@ class PlaybackWorker:
                 self._emit_observation("playback_heartbeat", snapshot, "playing")
             return False
         raise RuntimeError(f"unhandled derivation verdict: {verdict!r}")
+
+    def _report_long_pause(self, snapshot: dict[str, Any] | None,
+                          paused_seconds: Any) -> bool:
+        """长暂停分级上报；返回 True 表示已升级中断（本拍必须收口）。
+
+        ``paused_seconds`` 由推导层给出（``PlaybackRecord.paused_since``）。读不到就
+        零动作——采样间隔可调 2-60 秒，「停了多少拍」不是时长。
+        60 秒起按整分钟发 ``playback_paused_long``（同一分钟只发一条）——单条
+        ``playback_paused`` 丢了不会一直静音；300 秒走 ``_escalate``
+        （``paused_too_long``），恢复目标里的位置就是冻结点，宿主按既有
+        stop→start 链路续播。这里**不自动恢复播放**：``playback_paused`` 的既有
+        契约是不自动执行恢复，续不续由宿主决定（站点遮罩/DRM 过期也可能让它失败）。
+        """
+        if isinstance(paused_seconds, bool) or not isinstance(paused_seconds, (int, float)):
+            return False
+        if paused_seconds >= PAUSE_TOO_LONG_SECONDS:
+            self._escalate("paused_too_long", snapshot)
+            return True
+        if paused_seconds < PAUSE_NOTICE_SECONDS:
+            return False
+        minute = int(paused_seconds // PAUSE_NOTICE_SECONDS)
+        if minute <= self.paused_notice_minute:
+            return False
+        self.paused_notice_minute = minute
+        feature = self.provider.feature_state(snapshot)
+        self.event("playback_paused_long",
+                   paused_seconds=round(float(paused_seconds), 1),
+                   threshold_seconds=PAUSE_NOTICE_SECONDS,
+                   position_seconds=self.provider.time_of(snapshot),
+                   paused=None if feature is None else feature.get("paused"))
+        return False
 
     def _content_error_blocks_playback(self, snapshot: dict[str, Any] | None,
                                        feature: dict[str, Any] | None) -> bool:
@@ -2702,8 +2754,12 @@ class PlaybackWorker:
             controls_fade_seconds = round(time.monotonic() - fade_started_at, 2)
         # 这次暂停是本命令自己加的，必须还给调用方：原本就是暂停态的不碰
         # （``was_paused`` 读不到时也不碰，不拿猜测去改用户的播放状态）。
-        resume_state = (self._set_playback_state(page, True)
+        resume_state = (self._set_seek_playback_state(page, True)
                         if was_paused is False else None)
+        restore_pause_state = None
+        if (provider.id == "netflix" and was_paused is True
+                and result.get("player_seek", {}).get("resumed")):
+            restore_pause_state = self._set_seek_playback_state(page, False)
         # 恢复是最后一次状态变更：Netflix 实测「暂停→播放」必唤出进度条（~2.2s 自消，
         # 与输入方式无关），所以恢复之后要再等一次消退（不唤出的站瞬时返回）。
         # 门槛与上一次消退等待一致（landed 且 wait_controls）：失败路径要尽快返回诊断。
@@ -2724,7 +2780,9 @@ class PlaybackWorker:
             # 只有「确实读到落在开头」才报成功。读不到位置（landed=None）时 ok=False，
             # 由 landed_at_start=None 与 landed_at_start=False 区分「未知」与「确定没到」。
             # 详见 failures.md 的 F-probe-silent：空/缺省结果不得直接当事实。
-            "ok": bool(action_ok and landed),
+            "ok": bool(action_ok and landed and (provider.id != "netflix"
+                        or ((resume_state is None or resume_state.get("ok"))
+                            and (restore_pause_state is None or restore_pause_state.get("ok"))))),
             "landed_at_start": landed,
             "before_t": before_t,
             "after_t": after_t,
@@ -2736,6 +2794,8 @@ class PlaybackWorker:
             "paused_for_seek": pause_state["ok"],
             "resumed": None if resume_state is None else resume_state["ok"],
             "resume_mechanism": None if resume_state is None else resume_state["mechanism"],
+            "resume_reason": None if resume_state is None else resume_state.get("reason"),
+            "restore_pause_state": restore_pause_state,
             # null = 没等（没恢复 / wait_controls=false / 没落在开头），不是「已消退」
             "resumed_controls_hidden": resumed_controls_hidden,
             "resumed_controls_fade_seconds": resumed_controls_fade_seconds,
