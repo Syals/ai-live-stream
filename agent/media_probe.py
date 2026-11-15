@@ -312,7 +312,17 @@ MEDIA_SET_JS = r"""async ([want, minSeconds, size]) => {
     + `muted=${target.muted} paused=${target.paused} ready=${target.readyState}`;
   let error = null;
   try {
-    if (want) { await target.play(); } else { target.pause(); }
+    if (want) {
+      // **不能 await play()**：Playwright 的 frame.evaluate 没有执行超时，而站点控制器
+      // 在 DRM/缓冲期间可以让这个 Promise 悬着几十秒以上，整个 worker 线程就被拖死
+      // （实测表现：monitor/start 一路卡到 operation_timeout，之后的命令全部排队超时，
+      // 调试日志里什么都没有——线程正卡在这个 await 里）。这里只发起播放；是否真的
+      // 播起来由调用方用自己的读数（paused）在 QUIET_CONTROL_TIMEOUT 内复核。
+      const pending = target.play();
+      if (pending && typeof pending.then === 'function') pending.then(() => {}, () => {});
+    } else {
+      target.pause();
+    }
   } catch (e) { error = String((e && e.name) || e); }
   return {found: pool.length, applied: error === null && target.paused === !want,
           paused: target.paused, error: error, identity: identity};
@@ -323,9 +333,11 @@ def set_media_playing(page: Page, feature: dict[str, Any], want_playing: bool,
                       min_seconds: float = FEATURE_MIN_SECONDS) -> dict[str, Any]:
     """对已判定的正片元素调 play()/pause()（零输入事件）；只如实回报，不兜底。
 
-    元素自己承认（``paused`` 变成目标值）才算 ``applied=True``；``play()`` 被 autoplay
-    策略 reject 时把错误名带回去，不静默忽略。站点控制器是否跟随，由调用方用
-    provider 自己的读数复核（Disney+ 只能信 ``paused``，Netflix 还要重新缓冲）。
+    元素自己承认（``paused`` 变成目标值）才算 ``applied=True``；站点控制器是否跟随，
+    由调用方用 provider 自己的读数复核（Disney+ 只能信 ``paused``，Netflix 还要重新缓冲）。
+
+    ``play()`` 只**发起不等 Promise**：``page.evaluate`` 没有执行超时，站点控制器在
+    DRM/缓冲期间能让它悬着，等下去会把 worker 线程拖死（见 ``MEDIA_SET_JS`` 注释）。
     """
     try:
         frames = page.frames

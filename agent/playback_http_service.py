@@ -24,6 +24,8 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from playback_audit import append_jsonl
+from playback_recovery import default_faults_log_path, safe_url
 from playback_worker import PlaybackWorker
 from recovery_agent import RecoveryAgent
 from recovery_model import ModelClient, ModelConfig, ModelError
@@ -31,10 +33,14 @@ from recovery_model import ModelClient, ModelConfig, ModelError
 API_PROTOCOL_VERSION = "prime-video-api/v1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 43180
+DEFAULT_CALLBACK_URL = "http://127.0.0.1:2233/session/status"
 MAX_REQUEST_BYTES = 64 * 1024
 MAX_CALLBACK_URL_LENGTH = 2_048
-CALLBACK_TIMEOUT_SECONDS = 2
-CALLBACK_RETRY_DELAYS = (0.25, 0.5)
+CALLBACK_TIMEOUT_SECONDS = 5
+CALLBACK_RETRY_DELAYS = (1.0, 3.0)
+# 看门狗阈值必须大于「单条事件最坏耗时」= 3 次尝试 × 超时 + 两次退避（19s），
+# 否则按设计在重试的投递会被记成 callback_delivery_stalled。
+CALLBACK_STALL_WARNING_SECONDS = 25.0
 
 
 def utc_now() -> str:
@@ -43,9 +49,11 @@ def utc_now() -> str:
 
 
 class CallbackConfigurationError(ValueError):
-    """Raised when a C++ callback endpoint is not a local HTTP URL.
+    """Raised when the fixed event endpoint is not a local HTTP URL.
 
-    C++ 回调地址不是仅本机 HTTP URL 时抛出（映射为 HTTP 400 invalid_callback_url）。
+    只在**固定回调地址**自检失败时抛出（映射为 HTTP 400 invalid_callback_url）。
+    请求体里的 ``callback_url`` 已被忽略（事件固定推送到 ``DEFAULT_CALLBACK_URL``），
+    所以用户输入不可能触发这个错误。
     """
 
 
@@ -57,8 +65,11 @@ class EventCallbackDispatcher:
     """
 
     def __init__(self, stderr: Any) -> None:
-        """启动后台投递线程；stderr 用于投递最终失败时的脱敏日志输出。"""
-        self._stderr = stderr
+        """启动后台投递线程；保留 stderr 参数以兼容现有调用方。"""
+        self._fault_log_path = default_faults_log_path()
+        self._last_audit_error: str | None = None
+        self._last_drop_at = 0.0
+        self._in_flight: dict[str, Any] | None = None
         self._callback_url: str | None = None
         self._latest_event_id = 0
         self._lock = threading.Lock()
@@ -67,12 +78,30 @@ class EventCallbackDispatcher:
             target=self._run, name="playback-event-callback", daemon=True
         )
         self._thread.start()
+        self._watchdog_stop = threading.Event()
+        self._watchdog = threading.Thread(target=self._watch_delivery,
+                                          name="playback-callback-watchdog", daemon=True)
+        self._watchdog.start()
+
+    def _watch_delivery(self) -> None:
+        warned: dict[str, Any] | None = None
+        while not self._watchdog_stop.wait(1.0):
+            current = self._in_flight
+            if current is not None and current is not warned and (
+                    time.monotonic() - current["started"] >= CALLBACK_STALL_WARNING_SECONDS):
+                self._audit("callback_delivery_stalled", event_id=current["event_id"],
+                            callback_event=current["event"],
+                            elapsed_seconds=round(time.monotonic() - current["started"], 3),
+                            queued=self._deliveries.qsize())
+                warned = current
 
     @staticmethod
     def validate_callback_url(callback_url: Any) -> str:
         """校验回调地址必须是 <=2048 字符、无凭据、端口合法的 http://127.0.0.1 URL。
 
         非法时抛 CallbackConfigurationError；合法则原样返回该字符串。
+        现在唯一的调用者是 ``configure``，而 ``configure`` 只收到 ``DEFAULT_CALLBACK_URL``：
+        这是**固定地址的自检**，不是用户输入校验。
         """
         if not isinstance(callback_url, str) or not callback_url or len(callback_url) > MAX_CALLBACK_URL_LENGTH:
             raise CallbackConfigurationError("callback_url must be a non-empty HTTP URL no longer than 2048 characters.")
@@ -97,12 +126,14 @@ class EventCallbackDispatcher:
         with self._lock:
             previous_url = self._callback_url
             self._callback_url = validated_url
-            return previous_url
+        self._audit("callback_configured", callback_url=safe_url(validated_url))
+        return previous_url
 
     def restore(self, callback_url: str | None) -> None:
         """不加校验地把回调 URL 恢复为给定值（通常为 configure 之前的旧值或 None）。"""
         with self._lock:
             self._callback_url = callback_url
+        self._audit("callback_restored", callback_url=safe_url(callback_url))
 
     def clear(self) -> None:
         """清除回调 URL，之后 publish 的事件不再向 C++ 投递。"""
@@ -123,11 +154,41 @@ class EventCallbackDispatcher:
             }
         if callback_url is not None:
             self._deliveries.put((callback_url, payload))
+        else:
+            now = time.monotonic()
+            if now - self._last_drop_at >= 5.0:
+                self._last_drop_at = now
+                self._audit("callback_dropped_no_url", event_id=payload["event_id"],
+                            callback_event=payload.get("event"))
+
+    def _audit(self, event: str, **data: Any) -> None:
+        try:
+            append_jsonl(self._fault_log_path, {"at": utc_now(), "event": event, **data})
+            self._last_audit_error = None
+        except OSError as exc:
+            self._last_audit_error = type(exc).__name__
+
+    def diagnostics(self) -> dict[str, Any]:
+        with self._lock:
+            callback_url = self._callback_url
+        in_flight = self._in_flight
+        return {"callback_url": safe_url(callback_url),
+                "thread_alive": self._thread.is_alive(),
+                "queued": self._deliveries.qsize(),
+                "in_flight": None if in_flight is None else {
+                    "event_id": in_flight["event_id"],
+                    "event": in_flight["event"],
+                    "elapsed_seconds": round(time.monotonic() - in_flight["started"], 3)},
+                "last_audit_error": self._last_audit_error}
 
     def close(self) -> None:
         """投递哨兵 None 结束消费线程，最多等待 10 秒让它排空队列。"""
         self._deliveries.put(None)
         self._thread.join(timeout=10)
+        if self._thread.is_alive():
+            self._audit("callback_shutdown_timeout", queued=self._deliveries.qsize())
+        self._watchdog_stop.set()
+        self._watchdog.join(timeout=2)
 
     def _run(self) -> None:
         """后台投递线程主循环：逐条取出 (url, payload) 顺序投递，None 表示退出。"""
@@ -137,15 +198,23 @@ class EventCallbackDispatcher:
                 if delivery is None:
                     return
                 callback_url, payload = delivery
-                self._deliver(callback_url, payload)
+                self._in_flight = {"event_id": payload.get("event_id"),
+                                   "event": payload.get("event"),
+                                   "started": time.monotonic()}
+                try:
+                    self._deliver(callback_url, payload)
+                except Exception as exc:  # noqa: BLE001 - one bad event must not terminate delivery
+                    self._audit("callback_dispatch_error", callback_url=safe_url(callback_url),
+                                event_id=payload.get("event_id"),
+                                callback_event=payload.get("event"),
+                                error_type=type(exc).__name__)
+                finally:
+                    self._in_flight = None
             finally:
                 self._deliveries.task_done()
 
     def _deliver(self, callback_url: str, payload: dict[str, Any]) -> None:
-        """向 127.0.0.1 回调端点 POST JSON，2 秒超时，按固定退避重试 2 次。
-
-        全部重试耗尽后只写 stderr 日志并放弃（事件不重放，属已知限制）。
-        """
+        """向 127.0.0.1 POST JSON；失败重试两次，耗尽后写故障日志并放弃。"""
         parsed = urlsplit(callback_url)
         encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         path = parsed.path or "/"
@@ -158,17 +227,17 @@ class EventCallbackDispatcher:
                     "POST", path, body=encoded, headers={"Content-Type": "application/json; charset=utf-8"}
                 )
                 response = connection.getresponse()
-                response.read()
+                # 回调只需要状态码；接收端若不结束响应体，read() 会阻塞整个串行队列。
                 if 200 <= response.status < 300:
                     return
                 raise RuntimeError(f"unexpected HTTP status {response.status}")
             except (HTTPException, OSError, RuntimeError) as exc:
                 if attempt == len(CALLBACK_RETRY_DELAYS):
-                    self._stderr.write(
-                        f"[playback_http] callback delivery failed event_id={payload['event_id']}: "
-                        f"{exc.__class__.__name__}\n"
-                    )
-                    self._stderr.flush()
+                    self._audit("callback_delivery_failed", callback_url=safe_url(callback_url),
+                                event_id=payload.get("event_id"),
+                                callback_event=payload.get("event"),
+                                attempts=attempt + 1, error_type=type(exc).__name__,
+                                error=str(exc))
                     return
                 time.sleep(CALLBACK_RETRY_DELAYS[attempt])
             finally:
@@ -185,8 +254,8 @@ class PlaybackApiApplication:
         agent_model 非 None 时创建 RecoveryAgent 并把 recovery_owner 切为 ``agent``，
         使中断恢复由 Agent 而非 C++ 宿主接管。
         """
-        self.callbacks = EventCallbackDispatcher(stderr)
         self.core = PlaybackWorker(None, stderr, on_event=self._on_event)
+        self.callbacks = EventCallbackDispatcher(stderr)
         self.agent = (RecoveryAgent(agent_model, self._agent_command, self.core.recovery_store,
                                     allow_from_start=agent_allow_from_start,
                                     on_status=self.callbacks.publish)
@@ -232,10 +301,13 @@ class PlaybackApiApplication:
                                                       {"error": "process_restart_no_browser"})
             self.agent.start()
 
-    def command(self, method: str, params: dict[str, Any], timeout_seconds: float) -> dict[str, Any]:
+    def command(self, method: str, params: dict[str, Any], timeout_seconds: float,
+                *, client: str | None = None) -> dict[str, Any]:
         """向核心线程同步提交一条命令并等待结果，响应附加协议版本字段。
 
         这是 HTTP handler 线程进入 Playwright 线程的唯一通道（队列 + 回执）。
+        ``client`` 是 TCP 来源 ``ip:port``，只进命令审计：宿主每次请求新建连接，
+        所以「1.25 秒后的那条 stop 和前面那次 start 是不是同一个客户端」可辨。
         """
         response = self.core.submit(
             {
@@ -244,32 +316,39 @@ class PlaybackApiApplication:
                 "params": params,
             },
             timeout_seconds,
+            client=client,
         )
         return {**response, "protocol": API_PROTOCOL_VERSION}
 
-    def open_session(self, params: dict[str, Any]) -> dict[str, Any]:
+    def open_session(self, params: dict[str, Any], *,
+                     client: str | None = None) -> dict[str, Any]:
         """打开浏览器会话：先配置回调 URL，开窗失败时回滚到旧回调 URL。
 
         回调 URL 不下发给核心命令；整个流程受会话锁保护，避免并发开/关窗交错。
-        CallbackConfigurationError 会向上抛给 handler 转 400。
+        ``callback_url`` 参数被忽略（与 openapi 一致）：事件固定推送到
+        ``DEFAULT_CALLBACK_URL``，无论请求体传什么。只有该常量本身不合规时
+        ``configure`` 才会抛 ``CallbackConfigurationError``（handler 转 400）——
+        那是配置错误，不是用户输入。
         """
         with self._session_lock:
-            previous_callback_url = self.callbacks.configure(params.get("callback_url"))
+            previous_callback_url = self.callbacks.configure(DEFAULT_CALLBACK_URL)
             response = self.command(
                 "open_browser",
                 {key: value for key, value in params.items() if key != "callback_url"},
                 timeout_seconds=75,
+                client=client,
             )
             if not response.get("ok"):
                 self.callbacks.restore(previous_callback_url)
             return response
 
-    def close_session(self, session_id: str) -> dict[str, Any]:
+    def close_session(self, session_id: str, *, client: str | None = None) -> dict[str, Any]:
         """关闭会话：先取消该会话的 Agent 恢复任务，关窗成功后清除回调 URL。"""
         with self._session_lock:
             if self.agent is not None:
                 self.agent.cancel_session(session_id)
-            response = self.command("close_browser", {"session_id": session_id}, timeout_seconds=15)
+            response = self.command("close_browser", {"session_id": session_id},
+                                    timeout_seconds=15, client=client)
             if response.get("ok"):
                 self.callbacks.clear()
             return response
@@ -303,6 +382,26 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
         """把 BaseHTTPRequestHandler 的默认访问日志统一重定向到 stderr 并加前缀。"""
         sys.stderr.write(f"[playback_http] {format % args}\n")
 
+    def _client_label(self) -> str | None:
+        """TCP 来源 ``ip:port``；读不到时返回 None（不能因此影响请求处理）。"""
+        try:
+            host, port = self.client_address[:2]
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return f"{host}:{port}"
+
+    def _core_command(self, method: str, params: dict[str, Any], timeout_seconds: float) -> dict[str, Any]:
+        """handler 侧的命令入口：带上 TCP 来源，命令审计里才分得清哪一次调用。
+
+        Worker 串行执行命令，HTTP 访问日志又只进 stderr（冻结成 exe 后就是宿主的
+        管道），所以「这条 stop 是谁、什么时候入队的」只能靠这一层落盘。
+
+        名字不能叫 ``command``：`BaseHTTPRequestHandler` 把请求方法存在实例属性
+        ``self.command``（"GET"/"POST"），同名方法会被遮蔽成字符串。
+        """
+        return self.application.command(method, params, timeout_seconds,
+                                       client=self._client_label())
+
     def do_GET(self) -> None:
         """路由 GET：/v1/health、/v1/debug、/v1/sessions/{id}、/v1/sessions/{id}/playback。
 
@@ -311,21 +410,21 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         segments = [part for part in PurePosixPath(parsed.path).parts if part != "/"]
         if segments == ["v1", "health"]:
-            self._send_core_response(self.application.command("health", {}, timeout_seconds=3))
+            self._send_core_response(self._core_command("health", {}, timeout_seconds=3))
             return
         if segments == ["v1", "debug"]:
-            self._send_core_response(self.application.command("get_debug_settings", {}, timeout_seconds=3))
+            response = self._core_command("get_debug_settings", {}, timeout_seconds=3)
+            if response.get("ok"):
+                response["data"]["callback"] = self.application.callbacks.diagnostics()
+            self._send_core_response(response)
             return
         if len(segments) == 3 and segments[:2] == ["v1", "sessions"]:
-            self._send_core_response(
-                self.application.command(
-                    "get_browser_state", {"session_id": segments[2]}, timeout_seconds=5
-                )
-            )
+            response = self.application.core.cached_browser_state(str(uuid4()), segments[2])
+            self._send_core_response({**response, "protocol": API_PROTOCOL_VERSION})
             return
         if len(segments) == 4 and segments[:2] == ["v1", "sessions"] and segments[3] == "playback":
             self._send_core_response(
-                self.application.command(
+                self._core_command(
                     "get_playback_state", {"session_id": segments[2]}, timeout_seconds=10
                 )
             )
@@ -346,11 +445,11 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
         if body is None:
             return
         if segments == ["v1", "debug"]:
-            self._send_core_response(self.application.command("set_debug", body, timeout_seconds=3))
+            self._send_core_response(self._core_command("set_debug", body, timeout_seconds=3))
             return
         if segments == ["v1", "sessions"]:
             try:
-                self._send_core_response(self.application.open_session(body))
+                self._send_core_response(self.application.open_session(body, client=self._client_label()))
             except CallbackConfigurationError as exc:
                 self._send_error(HTTPStatus.BAD_REQUEST, "invalid_callback_url", str(exc))
             return
@@ -362,35 +461,38 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
                                      "Python Agent owns this interrupted session; wait or stop the monitor explicitly.")
                     return
                 self._send_core_response(
-                    self.application.command(
-                        "start_playback_monitor", {**body, "session_id": session_id}, timeout_seconds=75
+                    self._core_command(
+                        "start_playback_monitor", {**body, "session_id": session_id}, timeout_seconds=90
                     )
                 )
                 return
             if segments[3:] == ["monitor", "stop"]:
                 if self.application.agent is not None:
                     self.application.agent.cancel_session(session_id)
+                # 预算覆盖「stop 内补做片尾切集」的路径（回季页读清单 + 起播下一集，
+                # 实测约 10-15s）；普通 stop 是快路径，不受此预算影响。
                 self._send_core_response(
-                    self.application.command(
-                        "stop_monitor", {**body, "session_id": session_id}, timeout_seconds=10
+                    self._core_command(
+                        "stop_monitor", {**body, "session_id": session_id}, timeout_seconds=75
                     )
                 )
                 return
-            if segments[3:] == ["pause"]:
-                if self.application.agent is not None:
-                    self.application.agent.cancel_session(session_id)
-                self._send_core_response(
-                    self.application.command(
-                        "pause_playback", {**body, "session_id": session_id}, timeout_seconds=15
-                    )
+        if len(segments) == 4 and segments[:2] == ["v1", "sessions"] and segments[3] == "pause":
+            session_id = segments[2]
+            if self.application.agent is not None:
+                self.application.agent.cancel_session(session_id)
+            self._send_core_response(
+                self._core_command(
+                    "pause_playback", {**body, "session_id": session_id}, timeout_seconds=15
                 )
-                return
+            )
+            return
         if len(segments) == 4 and segments[:2] == ["v1", "sessions"] \
                 and segments[3] == "seek-to-start":
             # 拖动/重播需要按住鼠标多步移动，超时预算比控制命令宽；默认还要再等
             # 进度栏自然消退（典型 3.4s，上限 10s），所以比原来的 30s 再留余量
             self._send_core_response(
-                self.application.command(
+                self._core_command(
                     "seek_to_start", {**body, "session_id": segments[2]}, timeout_seconds=45
                 )
             )
@@ -399,13 +501,13 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
                 and segments[3] == "fullscreen":
             # 幂等的进入/退出浏览器级全屏：F11 只按一次并按几何验收
             self._send_core_response(
-                self.application.command(
+                self._core_command(
                     "set_fullscreen", {**body, "session_id": segments[2]}, timeout_seconds=20
                 )
             )
             return
         if segments == ["v1", "shutdown"]:
-            self._send_core_response(self.application.command("shutdown", {}, timeout_seconds=15))
+            self._send_core_response(self._core_command("shutdown", {}, timeout_seconds=15))
             self.application.request_shutdown()
             return
         self._send_error(HTTPStatus.NOT_FOUND, "not_found", "Unknown API path.")
@@ -415,7 +517,8 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         segments = [part for part in PurePosixPath(parsed.path).parts if part != "/"]
         if len(segments) == 3 and segments[:2] == ["v1", "sessions"]:
-            self._send_core_response(self.application.close_session(segments[2]))
+            self._send_core_response(self.application.close_session(
+                segments[2], client=self._client_label()))
             return
         self._send_error(HTTPStatus.NOT_FOUND, "not_found", "Unknown API path.")
 

@@ -87,6 +87,9 @@ def main() -> int:
     parser.add_argument("--fullscreen", action="store_true",
                         help="开窗时就进原生 F11，并让 monitor/start 带着 fullscreen=true")
     parser.add_argument("--sample-interval", type=float, default=5.0)
+    parser.add_argument("--start-first", action="store_true",
+                        help="不等人工播放：一检测到 /detail/ 页就发 monitor/start"
+                             "（复现『播放前调 start』的场景；aws 会自动点播放入口）")
     args = parser.parse_args()
 
     callback = ThreadingHTTPServer(("127.0.0.1", 0), CallbackHandler)
@@ -112,40 +115,70 @@ def main() -> int:
     print(f"[INFO] session={session_id} provider={opened['data'].get('provider')} "
           f"launch_mode={opened['data'].get('launch_mode')}")
 
-    print(f"[STEP] press play in the window within {args.wait}s, then monitoring starts")
-    started = False
-    deadline = time.monotonic() + args.wait
-    # 单个 paused=false 采样不算「在播」：实测 Disney+ 起播阶段会短暂 paused=false 又停回去，
-    # 拿单次采样当依据会让 monitor/start 紧接着报 playback_did_not_advance（422）。
-    streak: list[dict] = []
-    while time.monotonic() < deadline:
-        status, state = call(args.port, "GET", f"/v1/sessions/{session_id}/playback")
-        feature = read_playing(state)
-        if feature is None:
-            streak = []
-        else:
-            streak.append(feature)
-            print(f"[INFO] playback sample {len(streak)}: {json.dumps(feature, ensure_ascii=False)[:200]}")
-            if len(streak) >= 3:
-                started = True
-                break
-        time.sleep(3)
-    if not started:
-        print("[FAIL] nothing was playing before the wait expired")
-    else:
+    def start_and_watch(start_body: dict) -> None:
+        """发 monitor/start 并在成功后静置观察；失败时打出调试日志路径。
+
+        operation_timeout 的栈转储（command_timeout_stack）写在调试日志里，
+        复现卡死时第一时间把路径给出来，不用再首目录。
+        """
         status, result = call(args.port, "POST", f"/v1/sessions/{session_id}/monitor/start",
-                             {"sample_interval_seconds": args.sample_interval,
-                              "start_mode": args.start_mode,
-                              "fullscreen": args.fullscreen})
+                              start_body)
         print(f"[INFO] monitor/start -> {status} ok={result.get('ok')}")
         if not result.get("ok"):
             print(f"[FAIL] {json.dumps(result.get('error'), ensure_ascii=False)}")
+            _status, debug = call(args.port, "GET", "/v1/debug")
+            print(f"[INFO] debug log: {json.dumps(debug.get('data'), ensure_ascii=False)}")
+            # 失败也给一段人工播放的窗口：此时 stop 是否还能执行，本身就是测试对象
+            time.sleep(15)
+            return
+        print(f"[INFO] metadata={json.dumps(result['data'].get('metadata'), ensure_ascii=False)[:400]}")
+        # 把完整返回打出来：seek 机制与 F11 几何（innerHeight before/after）都在里面，
+        # 不打印就等于「跑了但没取证」。
+        print(f"[INFO] monitor/start data={json.dumps(result['data'], ensure_ascii=False)}")
+        time.sleep(args.monitor_seconds)
+
+    start_body = {"sample_interval_seconds": args.sample_interval,
+                  "start_mode": args.start_mode,
+                  "fullscreen": args.fullscreen}
+    started = False
+    if args.start_first:
+        # 复现「详情页已打开、还没点播放就调 /start」：只等页面选型，不等播放。
+        print(f"[STEP] open an episode detail page within {args.wait}s; "
+              f"monitor/start fires before any manual play")
+        deadline = time.monotonic() + args.wait
+        while time.monotonic() < deadline:
+            _status, state = call(args.port, "GET", f"/v1/sessions/{session_id}")
+            pages = (state.get("data") or {}).get("pages") or []
+            if any("/detail/" in (page.get("url") or "") for page in pages):
+                started = True
+                break
+            time.sleep(3)
+        if started:
+            start_and_watch(start_body)
         else:
-            print(f"[INFO] metadata={json.dumps(result['data'].get('metadata'), ensure_ascii=False)[:400]}")
-            # 把完整返回打出来：seek 机制与 F11 几何（innerHeight before/after）都在里面，
-            # 不打印就等于「跑了但没取证」。
-            print(f"[INFO] monitor/start data={json.dumps(result['data'], ensure_ascii=False)}")
-            time.sleep(args.monitor_seconds)
+            print("[FAIL] no /detail/ page was opened before the wait expired")
+    else:
+        print(f"[STEP] press play in the window within {args.wait}s, then monitoring starts")
+        deadline = time.monotonic() + args.wait
+        # 单个 paused=false 采样不算「在播」：实测 Disney+ 起播阶段会短暂 paused=false 又停回去，
+        # 拿单次采样当依据会让 monitor/start 紧接着报 playback_did_not_advance（422）。
+        streak: list[dict] = []
+        while time.monotonic() < deadline:
+            status, state = call(args.port, "GET", f"/v1/sessions/{session_id}/playback")
+            feature = read_playing(state)
+            if feature is None:
+                streak = []
+            else:
+                streak.append(feature)
+                print(f"[INFO] playback sample {len(streak)}: {json.dumps(feature, ensure_ascii=False)[:200]}")
+                if len(streak) >= 3:
+                    started = True
+                    break
+            time.sleep(3)
+        if not started:
+            print("[FAIL] nothing was playing before the wait expired")
+        else:
+            start_and_watch(start_body)
 
     status, stopped = call(args.port, "POST", f"/v1/sessions/{session_id}/monitor/stop", {})
     print(f"[INFO] monitor/stop -> {status} ok={stopped.get('ok')}")

@@ -12,8 +12,25 @@ from ctypes import wintypes
 from dataclasses import asdict, dataclass
 
 VK_F11 = 0x7A
+# 裸 Shift：唯一用途是“刷新用户的 transient activation”而**不改页面状态**（Netflix 对单独
+# 一个 Shift 无任何绑定，也不会移动光标）。实测 `requestFullscreen` 被拒的前提就是当时没有
+# 真实输入（见 tools/probe_netflix_fullscreen_inject.py）。
+VK_SHIFT_LEFT = 0xA0
+# ScrollLock：Netflix 与浏览器都不绑定它，且不属于 Chromium 的“修饰键”，所以 keydown 能算一次
+# 真实用户手势（Shift 这类修饰键实测**不算**）。只在“需要刷新 transient activation 但又不能
+# 移动鼠标、不能改变页面状态”时使用。
+VK_SCROLL_LOCK = 0x91
 KEYEVENTF_KEYUP = 0x0002
 INPUT_KEYBOARD = 1
+INPUT_MOUSE = 0
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_ABSOLUTE = 0x8000
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 SW_RESTORE = 9
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 MONITOR_DEFAULTTONEAREST = 2
@@ -22,13 +39,34 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 DISPLAY_TARGETS = ("primary", "secondary")
 BROWSER_EXECUTABLES = frozenset({"chrome.exe", "msedge.exe"})
+# 本进程实际驱动的浏览器（由 `playback_worker` 开窗时登记）。
+# 窗口身份靠标题子串匹配，而**用户自己的另一个浏览器可能正好开着同一个站**——实测 2026-11：
+# 自动化开 Edge 的 Netflix，用户自己的 Chrome 停在 Netflix 首页，两个标题都含 “Netflix”，
+# 于是身份不唯一 → `display_target_failed` / 不发 F11（安全拒绝是对的，但不能因此停摆）。
+# 单进程只驱动一个浏览器会话，所以把候选收紧到启动时的那个 exe 即可，
+# 既保留“唯一 + 前台”的安全前提，也不会把用户的窗口当成目标。
+_PREFERRED_BROWSER_EXECUTABLE: str | None = None
+
+
+def set_browser_executable(executable: str | None) -> None:
+    """登记本进程驱动的浏览器 exe（`msedge.exe` / `chrome.exe`），None 恢复不过滤。"""
+    global _PREFERRED_BROWSER_EXECUTABLE
+    value = executable.casefold() if executable else None
+    if value is not None and value not in BROWSER_EXECUTABLES:
+        raise ValueError(f"unsupported browser executable: {executable!r}")
+    _PREFERRED_BROWSER_EXECUTABLE = value
+
+
+def browser_executable_for(browser: str | None) -> str | None:
+    """渠道名（`edge`/`chrome`）→ exe 名；未知渠道返回 None（不过滤）。"""
+    return {"edge": "msedge.exe", "chrome": "chrome.exe"}.get(str(browser or "").casefold())
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 
 class MOUSEINPUT(ctypes.Structure):
-    """Win32 INPUT 联合体的鼠标事件分支（本模块只用键盘分支，保留以完整定义 INPUT）。"""
+    """Win32 INPUT 联合体的鼠标事件分支：dx/dy 在 MOUSEEVENTF_ABSOLUTE 下是整屏归一化坐标。"""
     _fields_ = [
         ("dx", wintypes.LONG),
         ("dy", wintypes.LONG),
@@ -103,6 +141,14 @@ user32.SetWindowPos.argtypes = [
     ctypes.c_int, ctypes.c_int, wintypes.UINT,
 ]
 user32.SetWindowPos.restype = wintypes.BOOL
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user32.ClientToScreen.restype = wintypes.BOOL
+user32.GetSystemMetrics.argtypes = [ctypes.c_int]
+user32.GetSystemMetrics.restype = ctypes.c_int
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.SetCursorPos.restype = wintypes.BOOL
 user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.GetClientRect.restype = wintypes.BOOL
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
@@ -374,6 +420,8 @@ def position_unique_chrome_window_on_primary(expected_title: str) -> dict:
 def chrome_windows(expected_title: str) -> list[WindowSnapshot]:
     """列出标题包含 expected_title 的可见顶层 Chrome 窗口。"""
     expected = expected_title.casefold()
+    allowed = (_PREFERRED_BROWSER_EXECUTABLE and {_PREFERRED_BROWSER_EXECUTABLE}) \
+        or BROWSER_EXECUTABLES
     candidates: list[int] = []
 
     @WNDENUMPROC
@@ -383,8 +431,9 @@ def chrome_windows(expected_title: str) -> list[WindowSnapshot]:
             return True
         # VS Code、Lark 等也使用 Chrome_WidgetWin_1。标题里恰好出现 Netflix 时，
         # 旧的子串匹配会把它们算成 F11 候选，导致安全拒绝或（若唯一）误发系统输入。
-        # 进程名再收紧到真实 Chrome/Edge，标题唯一性与前台校验仍然保留。
-        if _process_executable(_hwnd_value(hwnd)) not in BROWSER_EXECUTABLES:
+        # 进程名再收紧到真实 Chrome/Edge（有会话时只剩启动的那个），标题唯一性与
+        # 前台校验仍然保留。
+        if _process_executable(_hwnd_value(hwnd)) not in allowed:
             return True
         if expected in _window_text(hwnd).casefold():
             candidates.append(_hwnd_value(hwnd))
@@ -449,14 +498,82 @@ def focus_unique_chrome_window(expected_title: str) -> WindowSnapshot | None:
 
 def send_f11(hwnd: int) -> None:
     """仅对已在前台的指定窗口发送 F11，拒绝把系统输入发给其他应用。"""
+    _send_key(hwnd, VK_F11)
+
+
+def tap_shift(hwnd: int) -> None:
+    """对已在前台的窗口敲一下裸 Shift（**实测不给用户手势**，仅留作对照/排查）。"""
+    _send_key(hwnd, VK_SHIFT_LEFT)
+
+
+def tap_scroll_lock(hwnd: int) -> None:
+    """对已在前台的窗口敲一下 ScrollLock：刷新一次真实用户手势，不改页面状态。
+
+    与 ``send_f11`` 同一安全前提（窗口必须已在前台）。不移光标、不点击；ScrollLock
+    在 Netflix 与 Edge 上都没有绑定，所以它换来 `requestFullscreen` 需要的 transient
+    activation，而不会暂停/跳转/改窗口。
+    """
+    _send_key(hwnd, VK_SCROLL_LOCK)
+
+
+def _send_key(hwnd: int, vk: int) -> None:
+    """对已在前台的指定窗口发一次按下+抬起，拒绝把系统输入发给其他应用。"""
     if _hwnd_value(user32.GetForegroundWindow()) != hwnd:
         raise RuntimeError("target Chrome window is no longer foreground")
 
     events = (INPUT * 2)()
     events[0].type = INPUT_KEYBOARD
-    events[0].ki = KEYBDINPUT(wVk=VK_F11)
+    events[0].ki = KEYBDINPUT(wVk=vk)
     events[1].type = INPUT_KEYBOARD
-    events[1].ki = KEYBDINPUT(wVk=VK_F11, dwFlags=KEYEVENTF_KEYUP)
+    events[1].ki = KEYBDINPUT(wVk=vk, dwFlags=KEYEVENTF_KEYUP)
     sent = user32.SendInput(len(events), events, ctypes.sizeof(INPUT))
     if sent != len(events):
         raise ctypes.WinError(ctypes.get_last_error())
+
+
+def cursor_position() -> tuple[int, int]:
+    """返回当前鼠标位置（本进程坐标系）；失败抛 WinError。"""
+    point = wintypes.POINT(0, 0)
+    if not user32.GetCursorPos(ctypes.byref(point)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return point.x, point.y
+
+
+def client_origin_on_screen(hwnd: int) -> tuple[int, int]:
+    """返回窗口客户区左上角的屏幕坐标（设备像素）；失败抛 WinError。"""
+    point = wintypes.POINT(0, 0)
+    if not user32.ClientToScreen(_hwnd_value(hwnd), ctypes.byref(point)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return point.x, point.y
+
+
+def send_click(hwnd: int, x: int, y: int) -> dict:
+    """对指定窗口客户区坐标发一次真实左键点击（SetCursorPos + SendInput 按键）。
+
+    为什么必须走真实输入：requestFullscreen 要 transient user activation，而 Playwright
+    经 CDP 派发的鼠标事件不带用户手势——实测 Netflix 播放器全屏按钮在 CDP 点击下抛
+    "not granted"（页面 pageerror），真实点击才生效。安全前提与 send_f11 相同：
+    目标窗口必须已在前台，拒绝把系统输入发给其他应用。
+    """
+    if _hwnd_value(user32.GetForegroundWindow()) != hwnd:
+        raise RuntimeError("target Chrome window is no longer foreground")
+    left, top = client_origin_on_screen(hwnd)
+    screen_x, screen_y = left + x, top + y
+    # 定位用 SetCursorPos，不用 SendInput 的绝对坐标：后者按 0..65535 归一化到系统认定的
+    # 物理虚拟桌面，而本进程读到的窗口/指针坐标是另一套逻辑坐标，两者混用实测落点偏一半
+    # （请求 3614 落到 1807）。SetCursorPos 与 GetCursorPos 同域，随后的按键仍是真实输入。
+    if not user32.SetCursorPos(screen_x, screen_y):
+        raise ctypes.WinError(ctypes.get_last_error())
+    landed = cursor_position()
+    time.sleep(0.05)
+
+    events = (INPUT * 2)()
+    for index, flags in enumerate((MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)):
+        events[index].type = INPUT_MOUSE
+        events[index].mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=flags,
+                                      time=0, dwExtraInfo=0)
+    sent = user32.SendInput(len(events), events, ctypes.sizeof(INPUT))
+    if sent != len(events):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return {"client": {"x": x, "y": y}, "screen": {"x": screen_x, "y": screen_y},
+            "cursor": landed, "landed": landed == (screen_x, screen_y)}

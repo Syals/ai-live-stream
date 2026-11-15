@@ -23,16 +23,33 @@
 from __future__ import annotations
 
 import math
-import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
 from urllib.parse import urlparse
 
+from aws_vod import read_vod as aws_read_vod
+from disneyplus_episodes import advance_episode as advance_disneyplus_episode
+from disneyplus_episodes import content_segments as disneyplus_content_segments
+from disneyplus_episodes import play_id as disneyplus_play_id
+from disneyplus_vod import read_vod as disneyplus_read_vod
 from media_probe import feature_time as media_feature_time
 from media_probe import feature_video, identify, read_player
+from netflix_episodes import advance_episode as advance_netflix_episode
+from netflix_episodes import page_url as netflix_page_url
+from netflix_episodes import resolve_selection as netflix_resolve_selection
+from netflix_vod import read_vod as netflix_read_vod
+from netflix_episodes import watch_id as netflix_watch_id
+from playback_errors import CommandError
+from playback_recovery import safe_url
 from playwright.sync_api import Error as PlaywrightError
+from pv_episodes import advance_episode as advance_prime_episode
+from pv_episodes import canonical_entry_url, confirm_swapped_episode
+from pv_episodes import entry_detail_id as prime_entry_detail_id
+from pv_episodes import read_inventory_for_hero as read_prime_inventory
+from pv_episodes import resolve_selection as resolve_prime_selection
 from pv_page import (
     dismiss_consent,
     feature_state,
@@ -40,6 +57,13 @@ from pv_page import (
     signed_out,
 )
 from pv_page import feature_time as prime_feature_time
+from win_fullscreen import (
+    chrome_windows,
+    client_origin_on_screen,
+    client_size,
+    focus_unique_chrome_window,
+    send_click,
+)
 
 PROVIDER_AWS = "aws"
 PROVIDER_HBO = "hbo"
@@ -97,17 +121,17 @@ def _netflix_is_target_url(url: str) -> bool:
         and parsed.path.startswith("/watch/")
 
 
-# 市场/语言前缀：两字母国家码，可选带地区码（es-419 / en-gb / pt-br）。
-# 内容段（video/movies/series/browse）都不是这个形状，所以不会互相吃掉。
-_LOCALE_SEGMENT = re.compile(r"^[a-z]{2}(?:-[a-z0-9]{1,4})?$")
+# 市场/语言前缀（两字母国家码，可选带地区码 es-419 / en-gb / pt-br）的解析在
+# ``disneyplus_episodes``：切集适配器也要解析播放页 URL，那边是叶子模块。
 
 
 def _disneyplus_segments(url: str) -> list[str]:
-    """取 Disney+ 路径段；首段是市场/语言 locale（如 es-419）时跳过它。"""
-    parts = [part for part in urlparse(url).path.split("/") if part]
-    if parts and _LOCALE_SEGMENT.match(parts[0]):
-        return parts[1:]
-    return parts
+    """取 Disney+ 路径段；首段是市场/语言 locale（如 es-419）时跳过它。
+
+    实现放在叶子模块 ``disneyplus_episodes``：切集适配器也要解析播放页 URL，
+    而它 import 本模块会成环。这里保留同名入口，调用方不必知道段解析搬到了哪。
+    """
+    return disneyplus_content_segments(url)
 
 
 def _disneyplus_is_target_url(url: str) -> bool:
@@ -228,6 +252,76 @@ def _never_unreadable(state: dict[str, Any] | None) -> bool:
 
 
 @dataclass(frozen=True)
+class EpisodeControls:
+    """切集时站点模块可用的播放控制（实现在 worker）。
+
+    分工：站点模块只决定「按哪里 / 点哪个按钮 / 导航到哪」，播放状态怎么切由 worker
+    统一实现（它是唯一向 provider 钩子校验读数的地方，禁盲 toggle 的规则也只在那里）。
+    """
+
+    # 正在播的正片（未暂停、未静音、有画面且时长 > 300 秒）；没有则 None
+    playing: Callable[[Any], dict[str, Any] | None]
+    # 暂停正片并返回暂停位置（确认失败抛 CommandError）
+    pause: Callable[[Any], float | None]
+    # Escape 关播放器覆盖层（仅 Prime 有这种覆盖层）
+    close_player: Callable[[Any], None]
+    # 等正片推进（含「页面切换期空探针」的容忍）
+    wait_advance: Callable[..., dict[str, Any]]
+    # 真实移动指针唤出被站点收回的控件（Netflix 读「下一集」控件前必须做）
+    reveal: Callable[[Any], None]
+    # 是否已请求取消（宿主 stop/close 会置位）：站点模块在每步导航前检查，避免
+    # 「拍内切集做了一半导航 → stop 让位 → stop 内补做从头再导一遍」的双重重载
+    cancelled: Callable[[], bool] | None = None
+
+
+@dataclass(frozen=True)
+class EpisodeAdapter:
+    """片尾切集的站点页面动作（一个站点一套）。
+
+    ``advance`` 的签名统一为
+    ``advance(page, controls, *, pause, previous_id, season_url, detail_url, target_url,
+    started_label)``
+    → ``{"anchor": {...}, "position_seconds": float|None, "mechanism": str,
+    "media": {...}}``；``media`` 与 ``duration_seconds`` 可选（读不到就不给，worker 用锚点
+    与落地时长兜底，最后经 ``media_metadata.normalize_media`` 归一化成固定形状）。
+    失败一律抛 ``playback_errors.CommandError``（worker 翻译成人工事件与错误码）。
+    拿不到下一集时报 ``no_next_episode``。
+
+    **这个签名是契约**：worker 总是传满全部关键字参数，量个站点没用到也必须接收
+    （实测2026-11-12：``started_label`` 只加到了 Prime 的适配器，Netflix 片尾切集
+    直接报 ``TypeError: advance_episode() got an unexpected keyword argument
+    'started_label'``，下一集永远起不来）。契约由
+    ``tests/test_providers.py::EpisodeAdapterSignatureTest`` 守住。
+    """
+
+    advance: Callable[..., dict[str, Any]]
+    # 确认「监控中换了内容」是否为站点连播到期望的下一集（只读；pv_episodes.
+    # confirm_swapped_episode 的签名）。None = 该站点没有确认手段（netflix/
+    # disneyplus 的身份在 URL、hbo 无切集流程），恢复路径只能交人工。
+    confirm_swap: Callable[..., dict[str, Any]] | None = None
+
+
+def _netflix_content_identity(state: dict[str, Any] | None) -> str | None:
+    """Netflix 内容身份 = ``/watch/<id>`` 的 id；站点自己切集时它会变（实测无缝连播）。"""
+    return netflix_watch_id(str((state or {}).get("url") or ""))
+
+
+def _disneyplus_content_identity(state: dict[str, Any] | None) -> str | None:
+    """Disney+ 内容身份 = 播放页 ``/[locale/]play/<uuid>`` 的 uuid。
+
+    与 Netflix 同构：站点自己换集时 URL 会变。URL 若不随集变化（形态未实测），
+    切集动作另有「换源」兜底判据（``disneyplus_episodes.wait_for_new_episode``）。
+    """
+    return disneyplus_play_id(str((state or {}).get("url") or ""))
+
+
+_PRIME_EPISODES = EpisodeAdapter(advance=advance_prime_episode,
+                               confirm_swap=confirm_swapped_episode)
+_NETFLIX_EPISODES = EpisodeAdapter(advance=advance_netflix_episode)
+_DISNEYPLUS_EPISODES = EpisodeAdapter(advance=advance_disneyplus_episode)
+
+
+@dataclass(frozen=True)
 class Provider:
     """一个站点的全部差异。``read_state``/``feature_state`` 决定后续监控判据。"""
 
@@ -253,7 +347,7 @@ class Provider:
     # aws 同样不是秒开：实测 dcl=2.76s / video=14.47s / feature=23.08s。
     page_ready_timeout: float
     page_ready: Callable[[Any], bool]
-    # 无参数监控是否先自动点播放入口
+    # 是否启用播放入口自动点击；暂停恢复与连续单集切集不由此字段控制。
     auto_play: bool
     # 是否支持「回到开头」。aws=拖进度条；hbo=优先原生 restart_button（落点实测 0.01s，
     # 比拖动的 0.02-0.5s 更准），无该按钮时回退拖动。两者都返回同一形状的 dict。
@@ -271,9 +365,8 @@ class Provider:
     content_error: Callable[[dict[str, Any] | None], str | None]
     # 快照是否属于「页面在导航/上下文销毁」，不计入「没有播放器」
     snapshot_unreadable: Callable[[dict[str, Any] | None], bool]
-    # 未在播放且需人工介入时的错误码。aws 保持历史取值 play_trigger_not_found。
-    # hbo 的 manual_selection_required 意为「等人工点播放」——不是「没有可点的入口」，
-    # 详情页的 [data-testid=play_button] 实测可启动正片，只是 auto_play 未启用。
+    # 未确认到在推进的正片时的错误码。aws 保持历史取值 play_trigger_not_found。
+    # HBO 播放入口实测可用但未启用自动点击；错误不证明页面没有入口。
     no_trigger_error: str
     # 页面选不中目标时的错误码
     selection_error: str
@@ -306,6 +399,113 @@ class Provider:
     monotonic_position: bool = True
     # 非单调站点（Disney+）判定推进所需的最小前进量（秒）
     progress_min_seconds: float = 2.0
+    # 片尾切集：站点侧页面动作（None = 只发 playback_ended，不自动切集）
+    episodes: EpisodeAdapter | None = None
+    # 内容身份（Netflix 的 ``/watch/<id>``）：用来发现「站点自己切了集」。
+    # 不支持的站点为 None —— 那时片尾只能靠 ended / 位置到达时长，
+    # 而 Netflix 实测会在片尾前约 25 秒自己切走，位置永远到不了末尾。
+    content_identity: Callable[[dict[str, Any] | None], str | None] | None = None
+    # VOD 播放信息读取器（第一步获取层，``vod_info`` 契约）：零动作、只读。
+    # 基线在起播时建立，转移判定时重读；None = 该站无读取器（hbo 已废弃）。
+    vod_reader: Callable[[Any], Any] | None = None
+    # 窗口外换内容接管：新内容从片头起播时按切集接管（playback_ended →
+    # 暂停在新内容起点 → next_episode_ready），而非判成 page_navigated 中断。
+    # Disney+ 原由 monotonic_position=False 隐式获得该行为，这里显式化；
+    # aws 关闭——它有季页清单确认链（语义更强）；netflix 打开（2026-11 实机：
+    # 平台在正片 30 秒处自动切下一集被判成中断，恢复目标还指向旧集）。
+    head_start_takeover: bool = False
+    # 控件浮层视觉抑制（仅 netflix）：把站点自己的控件浮层设为透明。
+    # 这是全仓库**唯一**被授权的样式注入（见 ``_netflix_set_overlay_hidden``）：
+    # 仅 opacity:0、仅下述三个选择器、无任何 JS 行为；其他站为 None = 零动作。
+    set_overlay_hidden: Callable[[Any, bool], dict[str, Any]] | None = None
+    # 播放器层全屏（仅 netflix）：F11 只把浏览器 UI 藏起来（``document.fullscreenElement``
+    # 仍为 null），站点自己的全屏按钮才会把播放器切成 DOM 全屏。它需要**真实鼠标输入**
+    # ——``requestFullscreen`` 要 transient user activation，CDP 派发的点击被站点拒
+    # （实测 3/3 ``pageerror: not granted``）。None = 该站点没有这一层（零动作）。
+    player_fullscreen: Callable[[Any, bool], dict[str, Any]] | None = None
+    # 播放器壳是否已渲染（只读探针）：开窗时要**先**等它出现再按 F11，
+    # 因为 requestFullscreen 的用户手势只活约 5 秒，等播放器的时间不能吃掉这段窗口。
+    player_shell_ready: Callable[[Any], bool] | None = None
+    # 启动前的「当前选择」确认（仅 aws 实现）：人工播放/或停在详情页时，从详情页
+    # 主按钮 + 集清单解析出用户选的是哪一集；解析不出返回 None，调用方必须拒绝启动。
+    identify_selection: Callable[[Any], dict[str, Any] | None] | None = None
+    # 从已确认的集入口重播（不点 hero、不猜），并核对落地页仍是那一集。
+    launch_selection: Callable[[Any, dict[str, Any]], dict[str, Any]] | None = None
+    # 识别前是否要先用 Escape 关掉播放器回详情页：只有「详情页与播放器分离」的站点需要
+    # （aws 的播放器是覆盖层）；Netflix 的 /watch/<id> 本身就是身份，关掉反而丢掉位置。
+    close_before_identify: bool = False
+    # URL → 页面/集身份，用于比对落地页与启动前识别的结果。
+    page_identity: Callable[[str | None], str | None] | None = None
+    # 正片消失时是否先走「片尾候选」（确认站点是否已进入预期下一集，确认不了才按停滞
+    # 升级）。aws 实测会在两拍之间把正片收起（2026-11-13 T2 E2：最后一拍离结尾 5.3 秒
+    # 仍在播，下一拍播放器已 0x0），旧逻辑只数拍就当 stalled，playback_ended 永不发出。
+    end_candidate: bool = False
+
+
+# 详情页主按钮/集清单是渐进注水的：实测 8s 仍空、15s 才齐，读不到就轮询。
+SELECTION_POLLS = 10
+SELECTION_POLL_MS = 1_500
+
+
+def _prime_identify_selection(page: Any) -> dict[str, Any] | None:
+    """AWS：识别详情页上的当前选择；读不到清单/主按钮时轮询，仍未知返回 None。"""
+    for _attempt in range(SELECTION_POLLS):
+        try:
+            inventory = read_prime_inventory(page)
+            url = safe_url(page.url)
+            title = page.title()
+        except PlaywrightError:
+            # SPA 切路由/导航中：当作「还没注水」，继续轮询。
+            inventory, url, title = {"hero": None, "entries": {}, "seasons": {}}, None, None
+        selection = resolve_prime_selection(inventory, url=url, title=title)
+        if selection is not None:
+            return selection
+        if _attempt == 0 and not inventory.get("entries") and "/detail/" not in (url or ""):
+            # 搜索结果/首页：再等也不会长出集清单与主按钮，立即判未知（不让宿主白等 15s）。
+            return None
+        page.wait_for_timeout(SELECTION_POLL_MS)
+    return None
+
+
+def _netflix_identify_selection(page: Any) -> dict[str, Any] | None:
+    """Netflix：``/watch/<id>`` 就是内容身份；播放页不是 watch 形态就返回 None。"""
+    for _attempt in range(2):
+        url = netflix_page_url(page)
+        try:
+            title = page.title()
+        except PlaywrightError:
+            title = None
+        selection = netflix_resolve_selection(url, title)
+        if selection is not None:
+            return selection
+        page.wait_for_timeout(1_000)
+    return None
+
+
+def _prime_launch_selection(page: Any, selection: dict[str, Any]) -> dict[str, Any]:
+    """从已确认的集入口重播，并核对落地页仍是同一集（入口 ID 是唯一锚点）。"""
+    entry_url = canonical_entry_url(selection.get("entry_url") or "")
+    if entry_url is None:
+        raise CommandError(
+            "selection_entry_unavailable",
+            "The selected episode has no playable entry URL on the detail page.",
+            {"selection": selection},
+        )
+    page.goto(entry_url, wait_until="domcontentloaded", timeout=60_000)
+    landed = prime_entry_detail_id(safe_url(page.url) or "")
+    if landed != selection.get("detail_id"):
+        raise CommandError(
+            "selection_landing_mismatch",
+            "The episode entry did not land on the episode identified on the detail page.",
+            {"expected_detail_id": selection.get("detail_id"),
+             "landed_detail_id": landed, "entry_url": safe_url(entry_url)},
+        )
+    return {
+        "action": "launch_confirmed_selection",
+        "label": f"T{selection.get('season')} E{selection.get('episode')}",
+        "entry_url": safe_url(entry_url),
+        "input": "goto episode entry",
+    }
 
 
 def _prime_seek_to_start(page: Any, snapshot: dict[str, Any] | None) -> dict[str, Any]:
@@ -321,8 +521,13 @@ def _prime_seek_to_start(page: Any, snapshot: dict[str, Any] | None) -> dict[str
         return {"mechanism": "none", "ok": False, "reason": "no_player_on_this_page"}
     scrubber = find_scrubber(page)
     if scrubber["bar"] is None:
+        # candidates/player_bounds/dom 是现场唯一能区分「控件没渲染」与「候选被过滤」的证据，
+        # 必须随错误带出（不得像旧版那样丢成空列表）。
         return {"mechanism": "drag", "ok": False, "reason": "scrubber_not_found",
-                "candidates": scrubber.get("candidates", [])}
+                "candidates": scrubber.get("candidates", []),
+                "player_bounds": scrubber.get("player_bounds"),
+                "reveal_rounds": scrubber.get("reveal_rounds"),
+                "dom": scrubber.get("dom")}
     drag = drag_to_start(page, scrubber["bar"], sample=lambda: sample_time(page))
     return {"mechanism": "drag", "ok": True, "drag": drag,
             "scrubber": scrubber["bar"]}
@@ -386,6 +591,45 @@ def _drag_media_seek_to_start(page: Any, snapshot: dict[str, Any] | None) -> dic
 NETFLIX_TRACK_INSET = 2
 NETFLIX_AT_START_SECONDS = 0.5
 NETFLIX_MAX_ARROW_PRESSES = 4
+# 站点播放器对象（win.netflix.appContext.state.playerApp → videoPlayer → seek）：
+# 只读定位 + 调站点自己的方法，不改页面源码、不注入行为脚本（与 Disney+ 的 PLAYER_JS 同构）。
+# 实测（tools/probe_netflix_player_seek.py）：``seek`` 存在且 ``seek.length=1``，单位是秒。
+NETFLIX_PLAYER_SEEK_JS = r"""([seconds]) => {
+  const out = {found: false, called: false, reason: null};
+  try {
+    const app = window.netflix && window.netflix.appContext;
+    if (!app) return {...out, reason: 'no_netflix_app_context'};
+    const playerApp = app.state && app.state.playerApp;
+    const api = playerApp && typeof playerApp.getAPI === 'function' ? playerApp.getAPI() : null;
+    const videoPlayer = api && api.videoPlayer;
+    if (!videoPlayer) return {...out, reason: 'no_video_player_api'};
+    const ids = typeof videoPlayer.getAllPlayerSessionIds === 'function'
+      ? videoPlayer.getAllPlayerSessionIds() : [];
+    out.sessionIds = ids;
+    if (!ids.length) return {...out, reason: 'no_player_session'};
+    const player = videoPlayer.getVideoPlayerBySessionId(ids[0]);
+    if (!player || typeof player.seek !== 'function') {
+      return {...out, reason: 'player_has_no_seek'};
+    }
+    out.found = true;
+    out.seekLength = player.seek.length;
+    player.seek(seconds);
+    out.called = true;
+  } catch (e) {
+    out.reason = String((e && e.name) || e);
+  }
+  return out;
+}"""
+
+# 首选路径：站点播放器对象上的 ``seek(0)``（实测存在、单位秒、落点 ≈0）。
+# 轮询 500ms × 12 次 = 6 秒；实测跳变后位置要过几秒才变，调完立即读是旧值。
+NETFLIX_PLAYER_SEEK_POLL_MS = 500
+NETFLIX_PLAYER_SEEK_ATTEMPTS = 12
+# “已经回到开头”的判据：比拖轨道路径的 0.5 秒宽一点，因为播放态调完 seek(0) 会立刻
+# 继续推进，一次轮询就加 0.5 秒；worker 的落点容差是 15 秒 + 已耗时，2 秒稳在区间内。
+NETFLIX_PLAYER_SEEK_LANDED_SECONDS = 2.0
+# 落点在 2 —30 秒之间说明跳转生效但没到 0（实测拖动路径常见 5 秒）：再补一次 seek(0)
+NETFLIX_PLAYER_SEEK_MAX_CALLS = 2
 # 位置降到该值以下才算「提交的 seek 真的应用了」（实测旧值 213 秒 → 落点 5.8 秒）
 NETFLIX_APPLIED_SECONDS = 30.0
 NETFLIX_APPLY_ATTEMPTS = 30
@@ -394,6 +638,51 @@ NETFLIX_RESUME_ATTEMPTS = 12
 NETFLIX_ARROW_WAIT_ATTEMPTS = 12
 # 手柄查找重试：播放器缓冲时会收起底部控件（连 role=slider 一起从 DOM 里消失）
 NETFLIX_SCRUBBER_ATTEMPTS = 3
+
+# 控件浮层视觉抑制（实机取证 tools/probe_netflix_overlay_hide.py，shots/netflix-overlay-hide2.json）：
+# Netflix 把「暂停→播放」与位置跳变都渲染成底部控件浮层（~2.2s 自消，与输入方式无关，
+# probe_netflix_silent_resume.py 矩阵），而 from_start 必然含位置跳变。唯一不破「不注入行为脚本」
+# 边界的消除手段是把浮层设为透明：
+#   - 仅 ``opacity:0`` —— 几何不消失（find_scrubber_deep / controls_visible 探针照常读到站点的
+#     真实显示/收回状态，撤除时机有依据、无「弹回」竞态），命中测试不消失（实机验证
+#     opacity:0 下 elementFromPoint 仍命中 timeline-knob，原生拖动/点击照常可用）；
+#   - 选择器只点三个名（data-uia 是仓库长期依赖的稳定面）：底部控制栏 + 左上返回 + 右上举报；
+#     字幕容器（text-player/timed-text）与片尾 SeamlessControls 均不在内（实机验证 opacity=1）。
+# 站点逻辑完全不变（照样显示/收回，只是看不见）；撤除就是删掉这个 style 元素。
+NETFLIX_OVERLAY_STYLE_ID = "pv-controls-transparent"
+NETFLIX_OVERLAY_HIDE_CSS = (
+    '[data-uia="controls-standard"],'
+    '[data-uia="control-nav-back"],'
+    '[data-uia="control-flag"] { opacity: 0 !important; }'
+)
+
+
+def _netflix_set_overlay_hidden(page: Any, hidden: bool) -> dict[str, Any]:
+    """注入/撤除 Netflix 控件浮层的透明样式（全仓库唯一的样式注入，见常量注释）。
+
+    幂等：重复开启只改写同一个 style 元素（固定 id），关闭时元素不存在也报 ok。
+    失败只如实回报（reason），不拖异常 —— 视觉抑制是增强，不是判据。
+    """
+    result: dict[str, Any] = {"ok": False, "hidden": hidden, "reason": None}
+    try:
+        active = page.evaluate(
+            "([css, id, on]) => {"
+            "  let el = document.getElementById(id);"
+            "  if (on) {"
+            "    if (!el) { el = document.createElement('style'); el.id = id;"
+            "      document.head.appendChild(el); }"
+            "    el.textContent = css; return true;"
+            "  }"
+            "  if (el) { el.remove(); }"
+            "  return false;"
+            "}",
+            [NETFLIX_OVERLAY_HIDE_CSS, NETFLIX_OVERLAY_STYLE_ID, hidden])
+    except PlaywrightError as exc:
+        result["reason"] = f"evaluate_failed:{exc.__class__.__name__}"
+        return result
+    result["ok"] = True
+    result["active"] = bool(active)
+    return result
 
 
 # 上一次 hover 落点：同一位置再移一次不算活动（Netflix 不把无位移的 mousemove 当活动）
@@ -427,6 +716,267 @@ def hover_visible_player(page: Any, settle_ms: int = 400) -> None:
     page.mouse.move(x, y)
     if settle_ms:
         page.wait_for_timeout(settle_ms)
+
+
+# 播放器右下角全屏按钮的实机身份（tools/probe_netflix_fullscreen.py）：
+#   ``button[data-uia=control-fullscreen-enter]`` ⇄ ``control-fullscreen-exit``，44x44；
+#   aria 文案是本地化的（本机繁中「全螢幕」/「離開全螢幕」），只能认 data-uia。
+# 点击后 DOM 全屏落在 ``div[data-uia=watch-video]``，**窗口矩形不变** —— 这层不隐藏
+# 浏览器 UI（那是 F11 的职责），所以它是 F11 之上的叠加动作，不是替代品。
+NETFLIX_FULLSCREEN_ENTER = "control-fullscreen-enter"
+NETFLIX_FULLSCREEN_EXIT = "control-fullscreen-exit"
+# 按钮随底部控制栅一起被收起：每次点击前都要真实位移唤出，唤出/渲染本身有延迟
+NETFLIX_FULLSCREEN_ATTEMPTS = 3
+NETFLIX_FULLSCREEN_SETTLE_MS = 800
+# 等播放器壳（`div[data-uia=watch-video]`）出现的轮询粒度：只在“刚有过真实输入”的
+# 那几秒里用（transient activation 约 5 秒），所以粒度和总预算都要小。
+NETFLIX_FULLSCREEN_WAIT_POLL_MS = 400
+
+# **优先走元素接口，不碰鼠标**（tools/probe_netflix_fullscreen_inject.py 实机）：
+#   ``[data-uia=watch-video].requestFullscreen()`` 经 ``page.evaluate`` 调用就能生效，
+#   代价是它需要 transient user activation——**只要之前有过真实输入**（生产顺序里紧跟在
+#   F11 之后，SendInput 的真实按键算一次用户手势，窗口约 5 秒）就能 ``resolved``；
+#   没有任何真实输入时会抛 ``TypeError: not granted``（同一页面、同一元素的对照实测）。
+#   所以：先试元素接口（屏幕上不出现鼠标），被拒才退回真实鼠标点击。
+# ``exitFullscreen`` 不需要用户手势，退出永远走元素接口。
+NETFLIX_FULLSCREEN_REQUEST_JS = r"""(async () => {
+  const shell = document.querySelector('[data-uia="watch-video"]');
+  if (!shell) return {resolved: false, error: 'element_not_found'};
+  try {
+    await shell.requestFullscreen();
+    return {resolved: true};
+  } catch (error) {
+    return {resolved: false, error: String((error && error.name) || error),
+            message: String((error && error.message) || '').slice(0, 200)};
+  }
+})()"""
+
+NETFLIX_FULLSCREEN_RELEASE_JS = r"""(async () => {
+  if (!document.fullscreenElement) return {resolved: true, already: true};
+  try {
+    await document.exitFullscreen();
+    return {resolved: true};
+  } catch (error) {
+    return {resolved: false, error: String((error && error.name) || error),
+            message: String((error && error.message) || '').slice(0, 200)};
+  }
+})()"""
+
+# 只读：目标按钮矩形 + 当前 DOM 全屏元素 + 可见 video 数（无播放器时不白点）
+# ``opacity`` 一并读：控件浮层被 ``opacity:0`` 抑制时（见 ``_netflix_set_overlay_hidden``），
+# 按钮几何仍在、命中测试也仍通，所以**抑制着照样点得到**（2026-11-14 实机：抑制先注入、
+# 后点全屏，``ok=true``）；把透明度带回来只是让证据能证明“确实在抑制状态下点的”。
+NETFLIX_FULLSCREEN_JS = r"""([name]) => {
+  const rect = (el) => {
+    const r = el.getBoundingClientRect();
+    return {x: Math.round(r.x), y: Math.round(r.y),
+            w: Math.round(r.width), h: Math.round(r.height)};
+  };
+  const opacity = (el) => (el ? Number(getComputedStyle(el).opacity) : null);
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
+  };
+  const buttons = Array.from(document.querySelectorAll('button[data-uia="' + name + '"]'))
+    .filter(visible);
+  const controls = document.querySelector('[data-uia="controls-standard"]');
+  const shell = document.querySelector('[data-uia="watch-video"]');
+  const el = document.fullscreenElement;
+  return {
+    fullscreen: el ? {tag: el.tagName.toLowerCase(),
+                      data_uia: el.getAttribute('data-uia'), rect: rect(el)} : null,
+    // 播放器壳：元素接口的目标就是它，而它比 <video> 早得多（实测 4s vs 20.6s）
+    has_shell: !!shell,
+    shell_rect: shell ? rect(shell) : null,
+    button: buttons.length ? {data_uia: name, rect: rect(buttons[0]),
+                              opacity: opacity(buttons[0])} : null,
+    controls_opacity: opacity(controls),
+    videos: Array.from(document.querySelectorAll('video'))
+      .filter((v) => v.getBoundingClientRect().width > 0).length,
+  };
+}"""
+
+
+def _netflix_fullscreen_state(page: Any, want: bool) -> dict[str, Any]:
+    name = NETFLIX_FULLSCREEN_ENTER if want else NETFLIX_FULLSCREEN_EXIT
+    return page.evaluate(NETFLIX_FULLSCREEN_JS, [name])
+
+
+def _netflix_fullscreen_element(page: Any, want: bool) -> dict[str, Any]:
+    """不碰鼠标的路线：进全屏调元素自己的 ``requestFullscreen``，退出调 ``exitFullscreen``。
+
+    返回值只报事实（``resolved`` / ``error``），不抛异常：被拒（``not granted``）是正常的
+    一条分支（当时没有真实输入），调用方据此退回真实鼠标点击。
+    """
+    script = NETFLIX_FULLSCREEN_REQUEST_JS if want else NETFLIX_FULLSCREEN_RELEASE_JS
+    try:
+        return dict(page.evaluate(script) or {})
+    except PlaywrightError as exc:
+        return {"resolved": False, "error": f"evaluate_failed:{exc.__class__.__name__}"}
+
+
+def _netflix_click_on_page(page: Any, rect: dict[str, Any]) -> dict[str, Any]:
+    """用**真实**左键点击页面矩形的中心（CDP 点击没有用户手势，会被站点拒绝）。
+
+    页面坐标 → 窗口客户区坐标：``ClientToScreen(hwnd,0,0)`` 给的是标签栏顶部，
+    页面 viewport 还要再缩进 ``client_size - innerWidth/innerHeight``（实测窗口态
+    纵向 84px，F11 态 0）。绝不能改用 SendInput 的 0..65535 纯对坐标：实测请求
+    3614 会落到 1807。
+    """
+    x = rect["x"] + rect["w"] / 2
+    y = rect["y"] + rect["h"] / 2
+    target = focus_unique_chrome_window(page.title())
+    if target is None:
+        return {"ok": False, "reason": "window_identity",
+                "candidates": [item.to_dict() for item in chrome_windows(page.title())]}
+    dpr = float(page.evaluate("() => window.devicePixelRatio") or 1)
+    metrics = page.evaluate("() => ({w: window.innerWidth, h: window.innerHeight})")
+    client_w, client_h = client_size(target.hwnd)
+    origin = client_origin_on_screen(target.hwnd)
+    inset_x = client_w - int(metrics.get("w") or client_w)
+    inset_y = client_h - int(metrics.get("h") or client_h)
+    sent = send_click(target.hwnd, round(x * dpr) + inset_x, round(y * dpr) + inset_y)
+    return {"ok": True, "page": {"x": round(x), "y": round(y)}, "dpr": dpr,
+            "client_origin": list(origin), "inset": [inset_x, inset_y], **sent}
+
+
+def _netflix_fullscreen_matches(page: Any, want: bool,
+                               result: dict[str, Any]) -> bool:
+    """settle 后读回状态，确认 ``document.fullscreenElement`` 与期望一致。"""
+    try:
+        after = _netflix_fullscreen_state(page, want)
+    except PlaywrightError as exc:
+        result["reason"] = f"evaluate_failed:{exc.__class__.__name__}"
+        return False
+    result["fullscreen"] = after.get("fullscreen")
+    result["controls_opacity"] = after.get("controls_opacity")
+    return (after.get("fullscreen") is not None) == want
+
+
+NETFLIX_SHELL_JS = r"""() => !!document.querySelector('[data-uia="watch-video"]')"""
+
+
+def _netflix_player_shell_ready(page: Any) -> bool:
+    """播放器壳（`div[data-uia=watch-video]`）是否已渲染；读不到当作“还没好”。"""
+    try:
+        return bool(page.evaluate(NETFLIX_SHELL_JS))
+    except PlaywrightError:
+        return False
+
+
+def _netflix_player_fullscreen(page: Any, want: bool, wait_ms: int = 0) -> dict[str, Any]:
+    """Netflix 播放器层全屏（F11 之上的第二层）：**先试元素接口，不行才真实鼠标点击**。
+
+    实测依据（``tools/probe_netflix_fullscreen_inject.py``，证据
+    ``shots/netflix-fullscreen-inject.json``）：
+      - ``page.evaluate`` 调 ``[data-uia=watch-video].requestFullscreen()`` **能生效**
+        （``resolved=true``，``document.fullscreenElement`` 变 ``div[data-uia=watch-video]``）
+        ——屏幕上不会出现鼠标；前提是**刚有过真实输入**（生产顺序里紧跟在 F11 之后）；
+      - 同一页面无真实输入时抛 ``TypeError: not granted``（对照实测），所以要有鼠标兜底；
+      - ``document.exitFullscreen()`` 不需要用户手势，**退出永远不碰鼠标**；
+      - CDP 合成点击（``page.mouse.click``）同样被拒，只能真实 ``SendInput``，
+        而真实点击会把指针挪到右下角、屏幕上出现鼠标——所以它只当最后手段；
+      - 成功判据是 ``document.fullscreenElement`` 非空（叠加在 F11 上同样成立）；
+      - 页面上没有可见 video（首页/目录页）时不动作，返回 ``skipped``。
+
+    **抑制期间直接操作就行**：控件浮层被 ``opacity:0`` 抑制时按钮仍在 DOM 里、命中测试
+    也仍通（2026-11-14 实机：``ok=true`` 且 ``controls_opacity=0``），不需要先撤除抑制。
+
+    ``wait_ms``：等播放器壳出现的预算。**只在“刚有过真实输入”那几秒有意义**——
+    transient activation 约 5 秒，开窗时 F11 刚给过，所以开窗阶段要在这段窗口内把元素
+    接口调出去（没有播放器就轮询等一下，而不是直接 ``skipped``）；错过了窗口就只能
+    走鼠标兜底（实测过：静置后再进就报 ``not granted``）。
+
+    失败只如实回报（``ok=False`` + ``reason``），不抛异常：F11 已经铺满屏幕，
+    这一步是叠加，不能把一轮录制判死。
+    """
+    deadline = time.monotonic() + max(0, wait_ms) / 1000.0
+    result: dict[str, Any] = {"ok": False, "wanted": want, "attempts": 0,
+                              "skipped": None, "reason": None, "clicks": [],
+                              "element_calls": []}
+    # 「等播放器壳」不消耗尝试额度：开窗阶段的预算全部花在播放器还没渲染的时段上，
+    # 真正去调接口时往往只剩一次机会。
+    attempt = 0
+    while attempt < NETFLIX_FULLSCREEN_ATTEMPTS:
+        attempt += 1
+        result["attempts"] = attempt
+        try:
+            state = _netflix_fullscreen_state(page, want)
+        except PlaywrightError as exc:
+            result["reason"] = f"evaluate_failed:{exc.__class__.__name__}"
+            continue
+        in_fullscreen = state.get("fullscreen") is not None
+        result["fullscreen"] = state.get("fullscreen")
+        result["controls_opacity"] = state.get("controls_opacity")
+        if in_fullscreen == want:
+            result.update({"ok": True, "already": True, "reason": None})
+            return result
+        # 元素接口的目标是播放器**壳**（`div[data-uia=watch-video]`），不是 `<video>`：
+        # 实测 `/watch/<id>` 刚 domcontentloaded 时壳已经在、`<video>` 还是 0x0
+        # （`videos` 计数为 0），按 `<video>` 判就会白等满预算再 skipped。
+        if not state.get("shell_rect"):
+            if time.monotonic() < deadline:
+                page.wait_for_timeout(NETFLIX_FULLSCREEN_WAIT_POLL_MS)
+                result["waited_for_player"] = True
+                # 纯等待不消耗“尝试交互”的额度（否则开窗预算是被等待吃掉的）
+                attempt -= 1
+                result["attempts"] = attempt
+                continue
+            result.update({"ok": False, "skipped": "no_player_on_page"})
+            return result
+        element = _netflix_fullscreen_element(page, want)
+        element["wanted"] = want
+        result["element_calls"].append(element)
+        if element.get("resolved"):
+            page.wait_for_timeout(NETFLIX_FULLSCREEN_SETTLE_MS)
+            result["mechanism"] = "element_api"
+            if _netflix_fullscreen_matches(page, want, result):
+                result.update({"ok": True, "already": False, "reason": None})
+                return result
+            result["mouse_fallback_reason"] = "element_api_not_effective"
+        else:
+            result["mouse_fallback_reason"] = str(element.get("message") or element.get("error"))
+        # 退到真实鼠标：元素接口被拒（通常是“没有真实输入”，即没有 transient user
+        # activation）或调用了但没生效。代价是屏幕上会出现鼠标，所以它只是兜底。
+        try:
+            hover_visible_player(page, settle_ms=400)
+            state = _netflix_fullscreen_state(page, want)
+        except PlaywrightError as exc:
+            result["reason"] = f"evaluate_failed:{exc.__class__.__name__}"
+            continue
+        result["fullscreen"] = state.get("fullscreen")
+        result["controls_opacity"] = state.get("controls_opacity")
+        if (state.get("fullscreen") is not None) == want:
+            result.update({"ok": True, "already": True, "reason": None,
+                           "mechanism": "element_api"})
+            return result
+        button = state.get("button")
+        if not button:
+            result["reason"] = "button_not_visible"
+            continue
+        try:
+            clicked = _netflix_click_on_page(page, button["rect"])
+        except (PlaywrightError, OSError, RuntimeError) as exc:
+            result["reason"] = f"click_failed:{exc.__class__.__name__}"
+            continue
+        result["clicks"].append(clicked)
+        result["mechanism"] = "click"
+        if not clicked.get("ok"):
+            result["reason"] = str(clicked.get("reason") or "click_failed")
+            continue
+        page.wait_for_timeout(NETFLIX_FULLSCREEN_SETTLE_MS)
+        try:
+            after = _netflix_fullscreen_state(page, want)
+        except PlaywrightError as exc:
+            result["reason"] = f"evaluate_failed:{exc.__class__.__name__}"
+            continue
+        result["fullscreen"] = after.get("fullscreen")
+        if (after.get("fullscreen") is not None) == want:
+            result.update({"ok": True, "already": False, "reason": None})
+            return result
+        result["reason"] = "not_effective"
+    return result
 
 
 # 「回到开头」之后的收敛序列（worker 统一编排，四站共用）：
@@ -601,14 +1151,81 @@ def _media_controls_visible(page: Any) -> bool:
 
 
 def _netflix_seek_to_start(page: Any, snapshot: dict[str, Any] | None) -> dict[str, Any]:
-    """Netflix：轨道内松手提交 seek → 等它真正应用 → 恢复播放 → ArrowLeft 收进开头。
+    """Netflix 回开头：**先调站点播放器自己的 ``seek(0)``，不碰进度条**；不行才拖。
+
+    首选播放器对象（实测 ``tools/probe_netflix_player_seek.py``，证据
+    ``shots/netflix-player-seek.json``）：``player.seek`` 存在（``seek.length=1``）、
+    单位是**秒**，``seek(0)`` 落点读回 ≈0 后继续推进（after t=7.95）。比起拖轨道，
+    它不依赖手柄位置、不需要唤出控件、也不需要 ``ArrowLeft`` 收尾——用户实际要求就是
+    “回开头不要拖进度条”。
+
+    但它是站点内部 API（与 Disney+ 的 ``player_api`` 同构），不是原生输入，所以返回里
+    ``mechanism`` 必须区分，且它没生效时逐一回退到已经实机验证过的拖轨道路径。
+    """
+    from media_probe import sample_time
+
+    player = read_player(page)
+    feature = feature_video(player)
+    if feature is None:
+        return {"mechanism": "none", "ok": False, "reason": "no_player_on_this_page"}
+    baseline = feature.get("t")
+    api = _netflix_player_seek_start(page, sample_time)
+    if api["ok"]:
+        return {"mechanism": "player_api", "ok": True, "reason": None,
+                "player_seek": api, "baseline": baseline,
+                "position": api.get("position"), "paused": _feature_paused(page)}
+    dragged = _netflix_drag_to_start(page, sample_time, baseline)
+    return {**dragged, "player_seek": api, "fallback_reason": api.get("reason")}
+
+
+def _netflix_player_seek_start(page: Any, sample_time: Any) -> dict[str, Any]:
+    """调 ``player.seek(0)`` 并轮询落点；未到位时最多补一次调用、必要时先恢复播放。
+
+    实测约束：跳变后播放器重新缓冲，位置要过几秒才变（调完立即读是旧值）；暂停态下
+    站点可能根本不处理 seek——拖动路径就是靠恢复播放来确认应用的，这里沿用同一前提。
+    落点落在 2-30 秒（跳转生效但没到 0）时补一次 ``seek(0)``，不必去拖轨道。
+    """
+    result: dict[str, Any] = {"ok": False, "reason": "player_seek_unavailable",
+                              "position": None, "attempts": 0, "calls": 0}
+    calls = 0
+    for attempt in range(1, NETFLIX_PLAYER_SEEK_ATTEMPTS + 1):
+        result["attempts"] = attempt
+        if calls < NETFLIX_PLAYER_SEEK_MAX_CALLS:
+            try:
+                call = page.main_frame.evaluate(NETFLIX_PLAYER_SEEK_JS, [0])
+            except (PlaywrightError, AttributeError) as exc:
+                result["reason"] = f"evaluate_failed:{exc.__class__.__name__}"
+                return result
+            result["calls"] = calls = calls + 1
+            result["call"] = call
+            if not call.get("called"):
+                result["reason"] = str(call.get("reason") or "player_seek_unavailable")
+                return result
+            result["reason"] = "player_seek_not_applied"
+        position = sample_time(page)
+        result["position"] = position
+        if position is not None and position <= NETFLIX_PLAYER_SEEK_LANDED_SECONDS:
+            result.update({"ok": True, "reason": None})
+            return result
+        if position is not None and position <= NETFLIX_APPLIED_SECONDS:
+            continue  # 下一轮会补一次 seek(0)（额度用完则只等落点）
+        if attempt == 1 and _feature_paused(page):
+            # 站点在暂停态下可能不处理 seek：与拖动路径一样，先恢复播放再确认
+            result["resumed"] = _wait_for_netflix_playback(page)
+            continue
+        page.wait_for_timeout(NETFLIX_PLAYER_SEEK_POLL_MS)
+    return result
+
+
+def _netflix_drag_to_start(page: Any, sample_time: Any,
+                           baseline: float | None) -> dict[str, Any]:
+    """回退路径：轨道内松手提交 seek → 等它真正应用 → 恢复播放 → ArrowLeft 收进开头。
 
     四步都不可省（实测）：Prime 式越界松手在 Netflix 上**不提交**，还把它当成
     点了播放器背景 → 暂停；轨道内松手提交后 currentTime 仍是旧值（实测 213.3 秒不变）
     且 paused=true，播放器在重新缓冲——只等 1-3 秒不够，必须等位置真降下来，
     否则会向调用方报「已回到开头」而实际停在原地。
     """
-    from media_probe import sample_time
     from pv_seek import drag_to_start
 
     # 指针静止时 Netflix 会收回控件（含 role=slider 手柄），必须先原生移动唤出。
@@ -616,11 +1233,6 @@ def _netflix_seek_to_start(page: Any, snapshot: dict[str, Any] | None) -> dict[s
     # 1576x1086、比无 viewport 的窗口（innerHeight≈900）还高，底缘落在窗口之外，
     # 控件根本不出现（实测 chrome 只剩 player-view，seek 报 scrubber_not_found）。
     hover_visible_player(page)
-    player = read_player(page)
-    feature = feature_video(player)
-    if feature is None:
-        return {"mechanism": "none", "ok": False, "reason": "no_player_on_this_page"}
-    baseline = feature.get("t")
     bar, candidates = _find_netflix_scrubber(page)
     if bar is None:
         return {"mechanism": "drag", "ok": False, "reason": "scrubber_not_found",
@@ -1250,6 +1862,18 @@ PROVIDERS: dict[str, Provider] = {
         ensure_playing=partial(_ensure_playing, reader=_prime_read_state, feature_of=feature_state),
         set_playing_quiet=partial(_set_playing_quiet, reader=_prime_read_state,
                                  feature_of=feature_state),
+        # 片尾切集：回季页读清单 → 集入口起播（Prime 的入口形状是 /detail/<id>?autoplay=1）
+        episodes=_PRIME_EPISODES,
+        # 播放信息：清单体系收编到 vod_info 契约（hero 语义见 aws_vod 模块头）
+        vod_reader=aws_read_vod,
+        # 启动前身份确认：先认详情页上的当前选择，再从该集入口重播并核对落地 ID。
+        # 实测缺口：旧逻辑把「有视频在推进」当唯一判据，手动播放后直接 already_playing，
+        # 从搜索结果页起播时退回 /search 后更是没有任何身份可比。
+        identify_selection=_prime_identify_selection,
+        launch_selection=_prime_launch_selection,
+        close_before_identify=True,
+        page_identity=prime_entry_detail_id,
+        end_candidate=True,
     ),
     PROVIDER_HBO: Provider(
         id=PROVIDER_HBO,
@@ -1318,6 +1942,22 @@ PROVIDERS: dict[str, Provider] = {
                                  feature_of=_media_feature_of),
         no_trigger_error="manual_selection_required",
         selection_error="netflix_page_not_selected",
+        # 片尾切集：站点自己切了集（无缝连播）就接管并暂停，否则点原生「下一集」控件。
+        # 身份走 /watch/<id>：它与站点内部的 getMovieId() 一致，但不是内部接口。
+        episodes=_NETFLIX_EPISODES,
+        content_identity=_netflix_content_identity,
+        vod_reader=netflix_read_vod,
+        head_start_takeover=True,
+        # 控件浮层视觉抑制（唯一授权的样式注入，见 ``_netflix_set_overlay_hidden``）
+        set_overlay_hidden=_netflix_set_overlay_hidden,
+        # 播放器层全屏：F11 之后还点一次右下角全屏按钮（需真实鼠标输入，见
+        # ``_netflix_player_fullscreen``）——只有它会把播放器切成 DOM 全屏。
+        player_fullscreen=_netflix_player_fullscreen,
+        player_shell_ready=_netflix_player_shell_ready,
+        # 启动身份：/watch/<id> 即内容；不是 watch 页就拒绝启动（与 aws 同一道门）。
+        # 不设 launch_selection：播放页本身就是目标，重载只会丢掉当前进度。
+        identify_selection=_netflix_identify_selection,
+        page_identity=netflix_watch_id,
     ),
     PROVIDER_DISNEYPLUS: Provider(
         id=PROVIDER_DISNEYPLUS,
@@ -1363,6 +2003,11 @@ PROVIDERS: dict[str, Provider] = {
         stall_window_seconds=15.0,
         monotonic_position=False,
         # 实测位置读数刷新空档最长 12s（1s 采样 45 次），15s 才不会被门控刷新误判成停滞
+        # 片尾切集：站点自己换集就接管并暂停，否则找「下一集」控件原生点击（见 AGENTS.md）
+        episodes=_DISNEYPLUS_EPISODES,
+        content_identity=_disneyplus_content_identity,
+        vod_reader=disneyplus_read_vod,
+        head_start_takeover=True,
     ),
 }
 
@@ -1391,6 +2036,10 @@ def provider_public_fields() -> list[dict[str, Any]]:
             "browsers": list(provider.browsers),
             "auto_play": provider.auto_play,
             "seek": provider.seek,
+            # 片尾是否会自动切下一集（内部后台逻辑；调用方据此决定 stop/start 循环）
+            "episodes": provider.episodes is not None,
+            # 播放器层全屏是否自动点（目前仅 netflix）：F11 之外还会点站点自己的全屏按钮
+            "player_fullscreen": provider.player_fullscreen is not None,
         }
         for provider in PROVIDERS.values()
     ]

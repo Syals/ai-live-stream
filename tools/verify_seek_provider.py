@@ -6,8 +6,10 @@
   A. 详情页 + 有观看进度 → 点原生 restart_button（实测落点 0.01s）
   B. 播放页 → 无 restart_button → 回退拖进度条（实测落点 0.02-0.5s）
 
-本脚本直接调 ``provider.seek_to_start(page, snapshot)``，与 Worker 走的是
-**同一个函数**，因此能证明该实现真实可用（HTTP 层只是转发）。
+本脚本直接调 ``provider.seek_to_start(page, snapshot)``，机制部分与 Worker 走的是
+**同一个函数**，因此能证明该实现真实可用（HTTP 层只是转发）；差别是 Worker 现在
+**先暂停再调它**（`playback_worker._seek_to_start`），本脚本保持播放态调用 ——
+即本脚本测的是「机制本身」，不覆盖暂停态下的行为。
 
 判据全部走 CDP 数值（currentTime / paused / duration / readyState）。
 

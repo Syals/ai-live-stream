@@ -44,6 +44,37 @@ def default_debug_log_path() -> Path:
     return default_runtime_directory() / "playback-debug.log"
 
 
+def default_event_log_path() -> Path:
+    """事件日志默认路径（与调试日志同目录的 ``playback-events.log``）。
+
+    单独一份的理由：调试日志里的东西是 Agent 视角的采样，而宿主关心的是「我到底
+    收到/没收到哪条事件」。合成一份就得拨 debug 开关才能看事件，且 callback 交付
+    结果无处落脚；分开后事件流是常开的审计轨迹。
+    """
+    return default_debug_log_path().with_name("playback-events.log")
+
+
+def default_requests_log_path() -> Path:
+    """命令审计日志默认路径（与调试日志同目录的 ``playback-requests.log``）。
+
+    单独一份的理由来自 2026-11-12 那次事故：`monitor_started` 之后 1.25 秒来了
+    `monitor_stopped`，而两份日志都无法回答「这条 stop 是谁、什么时候发的」。
+    HTTP 访问日志只进 stderr，冻结成 exe 后就是宿主的管道；命令审计常开落盘，
+    记录方法、参数摘要、入队/开始/结束时刻、来源与当时状态。
+    """
+    return default_debug_log_path().with_name("playback-requests.log")
+
+
+def default_faults_log_path() -> Path:
+    """故障日志默认路径（与调试日志同目录的 ``playback-faults.log``）。
+
+    只写「程序无法自行继续」的时刻：播放中断、人工介入、命令失败/超时、未捕获异常。
+    与调试日志分开的理由：调试开关默认是关的，而故障现场必须常开、且不能被
+    每秒几十条的采样洪水挤掉。
+    """
+    return default_debug_log_path().with_name("playback-faults.log")
+
+
 def safe_url(url: str | None) -> str | None:
     """去掉 query/fragment，避免把 CDN 签名或临时 token 写入审计文件。"""
     if not isinstance(url, str) or not url:

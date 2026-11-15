@@ -5,7 +5,8 @@ JS 与坐标算法。
 
 实证（Edge --app / Chrome 网页窗口，1600x900，正片 2786 秒）：
 - scrubber 是 ``<input>``，矩形约 (109,788) 1381x4，``value`` 范围 0-100 百分比，
-  ``elementFromPoint`` 命中自身，所以原生鼠标事件能直接作用在它上面；
+  ``elementFromPoint`` 通常命中自身，所以原生鼠标事件能直接作用在它上面；
+  但也可能被 Prime 自己的悬停指示层盖住（见 find_scrubber：被盖不算不可拖）；
 - 拖动**只在松手时生效**：按住期间 currentTime 按 1.00x 正常播放（实测墙钟
   0.48s→1.79s 期间 13.94→15.25），没有实时 scrub 预览；
 - 落点必须**越出左边缘**：停在左边缘只等于 ~0.1% 时长（实测 2-4 秒），越界让
@@ -61,11 +62,50 @@ SCRUBBER_JS = """() => {
     });
   }
   const seen = new Set();
-  return found
-    .filter(f => !seen.has(`${f.x},${f.y},${f.w},${f.h}`) && seen.add(`${f.x},${f.y},${f.w},${f.h}`))
-    .sort((a, b) => b.w - a.w)
-    .slice(0, 12);
+  const unique = found
+    .filter(f => !seen.has(`${f.x},${f.y},${f.w},${f.h}`) && seen.add(`${f.x},${f.y},${f.w},${f.h}`));
+  // input 轨道永远留在返回里：详情页剧集卡片的 span 进度条会随「看过的集数」增长，
+  // 按宽度取前 12 条会把唯一能拖的 input 挤出证据（14:33 实机：12 条 426px span 占满）。
+  const tracks = unique.filter(f => f.tag === 'input' && f.h <= 16).sort((a, b) => b.w - a.w);
+  const rest = unique.filter(f => !(f.tag === 'input' && f.h <= 16)).sort((a, b) => b.w - a.w);
+  return [...tracks, ...rest.slice(0, 12)];
 }""".replace("%HINT%", SEEK_HINT)
+
+# 失败现场的播放器 DOM 快照（只读）：input 全量（含过小/被隐藏的）+ 正片祖先链。
+# 没有它就只能看被截断的候选，分不清「input 不在页面上」与「input 在但被过滤」。
+PLAYER_DOM_JS = r"""() => {
+  const sig = (el) => [
+    el.tagName.toLowerCase(),
+    el.getAttribute('role') || '',
+    el.getAttribute('data-testid') || '',
+    el.getAttribute('aria-label') || '',
+    String(el.className || ''),
+  ].join(' ').replace(/\\s+/g, ' ').trim();
+  const feat = [...document.querySelectorAll('video')]
+    .filter(v => (v.duration || 0) > 300 && !v.muted)
+    .sort((a, b) => (b.duration || 0) - (a.duration || 0))[0] || null;
+  const chain = [];
+  let node = feat;
+  for (let i = 0; i < 8 && node; i++) {
+    const r = node.getBoundingClientRect();
+    chain.push(`${sig(node).slice(0, 120)} ${Math.round(r.x)},${Math.round(r.y)} `
+      + `${Math.round(r.width)}x${Math.round(r.height)}`);
+    node = node.parentElement;
+  }
+  return {
+    video_chain: chain,
+    inputs: [...document.querySelectorAll('input')].slice(0, 20).map(el => {
+      const r = el.getBoundingClientRect();
+      return {sig: sig(el).slice(0, 120), x: Math.round(r.x), y: Math.round(r.y),
+              w: Math.round(r.width), h: Math.round(r.height),
+              shown: el.offsetParent !== null || el.getClientRects().length > 0};
+    }),
+    visibility: document.visibilityState,
+    hasFocus: document.hasFocus(),
+    viewport: {w: window.innerWidth, h: window.innerHeight},
+    scroll: {x: window.scrollX, y: window.scrollY},
+  };
+}"""
 
 # 按下/拖动点下面究竟是谁，含 5 层祖先链；拖动失败时用来区分「拖不动」与「没点到」。
 ELEMENT_AT_JS = """([x, y]) => {
@@ -112,41 +152,91 @@ def _viewport(page: Page) -> tuple[float, float]:
     return metrics.get("w", 1600), metrics.get("h", 900)
 
 
-def reveal_controls(page: Page) -> None:
-    """在已识别的正片底缘 hover，不能用窗口比例误唤详情页 hero 控件。"""
+# 唤出控件的落点（正片内的相对坐标）：中部、左中、右中、上中、底缘。
+# 旧实现的两个 attempt 最后都 hover 到同一条底缘（只差 96px），站点不把它当
+# 「新的指针活动」，于是重试等于原地重试——Netflix 侧已实测同一位置再移不算活动
+# （providers.hover_visible_player），Prime 的 14:33 事故是同一形态：控件条整条
+# 没挂载，6 次扫描只覆盖了两个相邻点。每次唤出必须换点。
+REVEAL_FRACTIONS = ((0.5, 0.5), (0.25, 0.5), (0.75, 0.5), (0.5, 0.2), (0.5, 0.97))
+REVEAL_SETTLE_MS = 800
+
+
+def reveal_controls(page: Page, fraction: tuple[float, float] = (0.5, 0.97),
+                    ) -> dict | None:
+    """在正片内按相对坐标 hover 唤出控件；返回当次读到的正片矩形。
+
+    坐标取自正片自身矩形，不用窗口比例：详情页 hero 也占满宽度，用窗口比例会
+    唤到 hero 的控件上。
+    """
     bounds = safe_evaluate(page, PLAYER_BOUNDS_JS)
     if bounds:
-        page.mouse.move(bounds["x"] + bounds["w"] / 2, bounds["y"] + bounds["h"] - 12)
+        x = bounds["x"] + bounds["w"] * fraction[0]
+        y = bounds["y"] + bounds["h"] * fraction[1]
     else:
         width, height = _viewport(page)
-        page.mouse.move(width / 2, height * 0.9)
-    page.wait_for_timeout(800)
+        x, y = width * fraction[0], height * fraction[1]
+    page.mouse.move(x, y)
+    page.wait_for_timeout(REVEAL_SETTLE_MS)
+    return bounds
+
+
+# 唤出预算：每次唤出后先纯轮询（不再移动指针，免得把站点的隐藏计时重置），整轮
+# 落空才换点再来一轮。起播初期播放器可能还在挂载/缓冲，Prime 在该窗口内不渲染
+# 底部控件（实测），3 轮 × (0.8s 唤出 + 4×0.4s 轮询) + 2×1.5s 轮间 ≈ 10 秒。
+# 首扫命中时零额外等待：快路径只付一次 ``REVEAL_SETTLE_MS``。
+SCRUBBER_RETRY_ROUNDS = 3
+SCRUBBER_POLLS_PER_ROUND = 4
+SCRUBBER_POLL_MS = 400
+SCRUBBER_RETRY_WAIT_MS = 1500
 
 
 def find_scrubber(page: Page) -> dict:
     """返回 ``{"bar": 选中矩形或 None, "candidates": [...], "attempt": ...}``。
 
-    先按属性扫一遍；一个候选都没有时把指针移到正片下缘再扫一遍。
+    每轮唤出控件（**换一个落点**，保证是新的指针活动），然后在不再移动指针的
+    前提下轮询若干次；整轮落空才等 ``SCRUBBER_RETRY_WAIT_MS`` 换点重来，最多
+    ``SCRUBBER_RETRY_ROUNDS`` 轮（预算见常量注释）。
+
+    失败时必须带回**最后一轮的原始候选**、正片矩形与播放器 DOM 现场
+    （``candidates`` / ``player_bounds`` / ``dom``）：``SCRUBBER_JS`` 的候选带
+    截断，光看它分不清「input 不在页面上」与「input 在但被过滤」。
     """
-    for attempt in ("hover-center", "hover-bottom"):
-        reveal_controls(page)
-        candidates = safe_evaluate(page, SCRUBBER_JS) or []
-        bounds = safe_evaluate(page, PLAYER_BOUNDS_JS)
-        usable = [c for c in candidates if not str(c.get("hit") or "").startswith("covered")]
+    candidates: list = []
+    player_bounds: dict | None = None
+    for index in range(SCRUBBER_RETRY_ROUNDS):
+        fraction = REVEAL_FRACTIONS[index % len(REVEAL_FRACTIONS)]
+        bounds = reveal_controls(page, fraction)
         if bounds:
-            usable = [c for c in usable if c["x"] + c["w"] > bounds["x"]
-                      and c["x"] < bounds["x"] + bounds["w"]
-                      and bounds["y"] <= c["y"] <= bounds["y"] + bounds["h"]]
-        # 正片轨道是细的百分比 input；详情 hero 的 progress-bar 虽也含 progress，
-        # 却更高且会把视频仍在播放的拖动伪装成成功。
-        tracks = [c for c in usable if c.get("tag") == "input" and c.get("h", 0) <= 16]
-        if tracks:
-            return {"bar": max(tracks, key=lambda c: c["w"]), "candidates": candidates, "attempt": attempt}
-        # 没找到正片 input 就安全失败；绝不回退去拖 hero / 剧集卡片的 span 进度条。
-        if attempt == "hover-center":
-            width, height = _viewport(page)
-            page.mouse.move(width / 2, height * 0.9)
-    return {"bar": None, "candidates": [], "attempt": "exhausted"}
+            player_bounds = bounds
+        for poll in range(SCRUBBER_POLLS_PER_ROUND + 1):
+            if poll:
+                page.wait_for_timeout(SCRUBBER_POLL_MS)
+            candidates = safe_evaluate(page, SCRUBBER_JS) or []
+            within = candidates
+            if bounds:
+                within = [c for c in within if c["x"] + c["w"] > bounds["x"]
+                          and c["x"] < bounds["x"] + bounds["w"]
+                          and bounds["y"] <= c["y"] <= bounds["y"] + bounds["h"]]
+            # 正片轨道是细的百分比 input；详情 hero 的 progress-bar 虽也含 progress，
+            # 却更高且会把视频仍在播放的拖动伪装成成功。
+            tracks = [c for c in within if c.get("tag") == "input" and c.get("h", 0) <= 16]
+            if tracks:
+                # 「covered」不再一票否决 input 轨道：盖住它的常是 Prime 自己的悬停
+                # 指示层（渲染在指针 x 上；实测 Win11 1584 宽布局下轨道中心 791.5
+                # 恰好撞上指针停靠点 792，可拖的轨道被误报 scrubber_not_found）。
+                # 实际按下点在轨道 85% 处、不在该层上；落点另有位置读数兑底，
+                # 所以被盖的 input 也可拖，只是未覆盖的优先。非 input 候选
+                # （hero/剧集卡片进度条）维持原拒绝，不得拖它们。
+                tracks.sort(key=lambda c: (str(c.get("hit") or "").startswith("covered"),
+                                           -c.get("w", 0)))
+                return {"bar": tracks[0], "candidates": candidates,
+                        "attempt": f"reveal-{index + 1}", "reveal_rounds": index + 1,
+                        "player_bounds": bounds}
+        if index + 1 < SCRUBBER_RETRY_ROUNDS:
+            page.wait_for_timeout(SCRUBBER_RETRY_WAIT_MS)
+    return {"bar": None, "candidates": candidates, "attempt": "exhausted",
+            "reveal_rounds": SCRUBBER_RETRY_ROUNDS, "player_bounds": player_bounds,
+            "dom": safe_evaluate(page, PLAYER_DOM_JS)}
 
 
 def drag_to_start(

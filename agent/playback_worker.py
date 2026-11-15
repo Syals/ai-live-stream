@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import json
 import queue
 import sys
@@ -24,42 +25,85 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 from typing import Any, TextIO
 from uuid import uuid4
 
+from aws_vod import vod_from_selection
+from episode_continuity import EpisodeContinuity
+from media_metadata import normalize_media
+from playback_audit import BACKUP_COUNT, MAX_FILE_BYTES, append_jsonl, summarize_params
+from playback_errors import CommandError, OperationCancelled
+from playback_record import PlaybackRecord
 from playback_recovery import (
     MAX_NETWORK_FAILURES,
     RecoveryStore,
     default_debug_log_path,
+    default_event_log_path,
+    default_faults_log_path,
+    default_requests_log_path,
     safe_url,
 )
 from playback_recovery import (
     utc_now as recovery_utc_now,
+)
+from playback_transitions import (
+    # 数值门槛的唯一权威在推导层；这里 re-export 供旧引用点（外部无引用，仅保持
+    # 模块表面不变）。worker 自身不再散装比对这些门槛。
+    DURATION_DRIFT_SECONDS,
+    EPISODE_DURATION_MAX_RATIO,
+    EPISODE_END_WINDOW_SECONDS,
+    EPISODE_START_WINDOW_SECONDS,
+    POSITION_REWIND_SECONDS,
+    VERDICT_CONTENT_REPLACED_MID,
+    VERDICT_EPISODE_ADVANCED,
+    VERDICT_EPISODE_ADVANCED_BY_COORDINATES,
+    VERDICT_EPISODE_COMPLETE,
+    VERDICT_EPISODE_REPLACED_HEAD,
+    VERDICT_NAVIGATING,
+    VERDICT_PAGE_LEFT_DOMAIN,
+    VERDICT_PLAYER_INVISIBLE,
+    VERDICT_PLAYER_MISSING,
+    VERDICT_SAME_PAUSED,
+    VERDICT_SAME_PLAYING,
+    VERDICT_SEEK_BACK,
+    VERDICT_STALLED_WINDOW,
+    VERDICT_TRANSITION_PENDING,
+    Derivation,
+    TransitionCaps,
+    TickObservation,
+    derive,
 )
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 from playwright.sync_api import Error as PlaywrightError
 from providers import (
     CONTROLS_FADE_TIMEOUT_SECONDS,
     DEFAULT_PROVIDER,
+    PROVIDER_AWS,
     PROVIDER_CHOICES,
+    EpisodeControls,
     Provider,
     get_provider,
     host_belongs_to,
+    hover_visible_player,
     provider_public_fields,
 )
 from pv_browser import BROWSER_CHOICES, launch, viewing_profile, widevine_report
 from pv_page import click_trigger, find_play_trigger
 from pv_seek import AT_START_SECONDS
+from vod_info import VodInfo
 from win_fullscreen import (
     DISPLAY_TARGETS,
+    browser_executable_for,
     chrome_windows,
     focus_unique_chrome_window,
     measure_browser_fullscreen,
     position_unique_chrome_window,
     send_f11,
+    set_browser_executable,
 )
 from win_fullscreen import (
     snapshot as window_snapshot,
@@ -67,18 +111,104 @@ from win_fullscreen import (
 
 PROTOCOL_VERSION = "prime-video-worker/v1"
 LAUNCH_MODES = ("app", "web")
+# 开窗默认就进浏览器级 F11。全屏意图是会话级的，``monitor/start`` 省略 ``fullscreen``
+# 时继承它，所以这一个默认值就覆盖「人工选片 → 监控 → 中断恢复」整条链路；
+# 要窗口态就在开窗时（或 ``…/fullscreen``）显式传 false。
+DEFAULT_FULLSCREEN = True
+# 开窗阶段等播放器壳的预算：必须留在 transient activation 的窗口内（约 5 秒），
+# 否则元素接口一定报 not granted、只能走会移动鼠标的点击兜底。实测播放器壳
+# 在 domcontentloaded 之后 1-3 秒内出现，4 秒足够且留了余量。
+# F11 之后到元素接口之间的尾部预算：实测 F11 引起的视口变化会让 Netflix **重挂播放器壳**
+# （MISSING → 400ms 后才重新出现），所以尾部队列里还要再轮询一下，但整段仍必须留在
+# transient activation 的 5 秒窗口内（F11 校验本身已占 1.5 秒）。
+PLAYER_FULLSCREEN_TAIL_MS = 2_500
+# 等播放器壳的预算（F11 之前）：实测 /watch 页壳在 domcontentloaded 之后数秒内出现，
+# 这条等待不吃用户手势窗口（还没按键），所以可以给宽一点；非目标页不等待。
+PLAYER_SHELL_WAIT_MS = 15_000
+PLAYER_SHELL_POLL_MS = 400
 DEFAULT_SAMPLE_INTERVAL_SECONDS = 5.0
 MIN_SAMPLE_INTERVAL_SECONDS = 2.0
 MAX_SAMPLE_INTERVAL_SECONDS = 60.0
 STALL_SAMPLE_LIMIT = 3
-# 回到开头后先把播放钉在暂停态再读落点：这 5 秒给异步 seek 落地/页面重载留余量。
-# 暂停态位置冻结，等多久都不会把落点读漂。
-SEEK_SETTLE_MS = 5_000
+# 换集/换内容的阈值常量（片尾窗口/片头窗口/时长漂移/比值帽/回退门槛）已迁至
+# ``playback_transitions``（本文件顶部 re-export）；monitor_tick 的分类判定不再
+# 散装比对这些门槛，全部交给推导层。
+# 转移待定（transition_pending）的有界确认预算：4 轮 × 1.5s = 6s。新内容事实读不到
+# 时推导层绝不猜，但也不能无限等——预算耗尽按现行 identity 变化分支升级中断。
+TRANSITION_PENDING_MAX_ATTEMPTS = 4
+TRANSITION_PENDING_POLL_MS = 1_500
+# 推导层「内容转移」判定的集合（分派入口用）：接管三种 + 换片；episode_complete
+# 是同内容的片尾，不在此集合。内容转移的判定与顺序见 playback_transitions.derive。
+_CONTENT_TRANSITION_VERDICTS = (
+    VERDICT_EPISODE_ADVANCED,
+    VERDICT_EPISODE_ADVANCED_BY_COORDINATES,
+    VERDICT_EPISODE_REPLACED_HEAD,
+    VERDICT_CONTENT_REPLACED_MID,
+)
+# 升级 playback_stalled 前复核：等这么久再读一次位置（给真实播放留出可观测的推进量），
+# 比停滞读数多走这么多秒就说明其实在播。
+STALL_CONFIRM_WAIT_MS = 1_200
+# 「文案 + readyState 低值」还不足以判死：升级前再复读一轮（与停滞同一种模式）。
+# 实测（2026-11-14，Downloads/look）：人工把进度条拖到片尾，播放器换流期间同一采样是
+# size=1920x1080 / error=null / ready=1 / paused=true，同时 3 条 DASH 分片 ERR_ABORTED、
+# 页面文案「Subtítulos no disponibles」；旧写法 32ms 后就 playback_interrupted。
+CONTENT_ERROR_CONFIRM_WAIT_MS = 1_800
+CONTENT_ERROR_CONFIRM_POLL_MS = 300
+# 关播放器覆盖层：Escape 只在播放器自己拿着键盘焦点时才生效。实测（2026-11-14
+# `tools/probe_escape_close.py`，Prime）：程序化起播 + 静默暂停之后 `document.activeElement`
+# 停在详情页 `BODY`，此时 Escape 与 Space 都被丢弃（0/1、0/3），键盘事件根本没进播放器；
+# 真实点击画面一次之后 4/4 都在 1.14-1.19 秒内关掉（指针位移不能转移焦点，0/3）。
+# 所以按键只是第一步，真正的判据是轮询「正片是否从 DOM 消失」。
+CLOSE_PLAYER_POLL_MS = 250
+# 第一次按键的耐心：能关掉时实测只要 1.14-1.28 秒，所以 2.5 秒（旧固定值）足够；
+# 超时就说明键没进播放器，再等也没用 —— 直接改走「点击 + 再按」。
+CLOSE_PLAYER_FIRST_ESCAPE_SECONDS = 2.5
+# 点击交出输入之后的耐心：容纳站点真正拆除覆盖层（实测点击后 1.2 秒内关掉）。
+CLOSE_PLAYER_RETRY_TIMEOUT_SECONDS = 6.0
+VIEWPORT_JS = "() => ({w: window.innerWidth, h: window.innerHeight})"
+CLOSE_PLAYER_DOM_JS = r"""() => {
+  const ae = document.activeElement;
+  return {
+    activeElement: ae ? {tag: ae.tagName, id: ae.id, cls: String(ae.className).slice(0, 60)} : null,
+    hasFocus: document.hasFocus(),
+  };
+}"""
+STALL_CONFIRM_PROGRESS_SECONDS = 0.5
+# 片尾候选的确认次数上限（每拍一次）：播放器消失后逐拍重读剧集页，确认是预期下一集就
+# 按片尾收口；连续这么多拍都确认不了才退回原有停滞升级（不猜、不无限等）。
+END_CANDIDATE_MAX_ATTEMPTS = 3
+# 读落点前的固定等待：给异步 seek 落地/页面重载留余量。
+# 旧值 5 秒是为「播放态拖动 + 之后才暂停」的漂移留的余量；现在暂停在 seek 之前，
+# 位置本来就冻结，只要够读，不需要再等站点把推进停下来。
+SEEK_SETTLE_MS = 1_500
+# 暂停确认：落点读数前复查 paused。预暂停对「机制自己起播」的站点无效
+# （HBO 的 restart_button 点击即起播、Netflix 机制内主动恢复播放），所以这里必须复查，
+# 不成立就再钉一次。
+SEEK_PAUSE_CONFIRM_ATTEMPTS = 3
+SEEK_PAUSE_CONFIRM_POLL_MS = 400
+# 落点容差（秒）：判据还要把「松开进度条之后已经流走的时间」加回来——有的机制会自己
+# 起播（HBO 点 restart_button 立即播、Netflix 机制内主动恢复播放），播放态位置按 1.00x
+# 在走，不加会假失败。值本身只覆盖「暂停态下从未拖动过」的那一段：真实拖动落点实测
+# 0.02-0.5 秒（Prime）/ 0.01（HBO restart_button）/ 0.06（Netflix），而机制失败时的
+# 读数就是「刚从 0 起播的几秒」（2026-11-14 两次实机为 4.88 / 5.02 秒）。
+# 旧值 15 秒是给「先拖后暂停」时代的读取漂移留的（当时正常落点被读成 2.62 秒），
+# 顺序改成暂停在 seek 之前后漂移已不存在，15 秒会把 8-14 秒的错起点也当开头。
+SEEK_LANDING_TOLERANCE_SECONDS = 5.0
+# 推进等待期间的补恢复次数：Prime 的站点控制器会把程序化 play() 重新按回暂停
+# （实测 resume 报 ok 后 19 个采样全部 paused=true）；有界补推，耗尽后交给原有的
+# playback_did_not_advance 错误，而不是无限等人工。
+STARTUP_RESUME_ATTEMPTS = 2
 RECOVERY_RETRY_DELAYS_SECONDS = (5, 10, 20)
 WINDOW_METRICS_JS = """() => ({innerHeight: window.innerHeight, documentFullscreen: Boolean(document.fullscreenElement)})"""
 # 监控中发现全屏掉了以后，每个 tick 最多补按几次 F11。超出就不再尝试：人工主动退出
 # 全屏时，无限抢回来会把用户的窗口变成 Agent 的。上限只用来兜住真掉一次的情况。
 FULLSCREEN_RESTORE_MAX_ATTEMPTS = 3
+# 只读命令（宿主会高频轮询）成功时不进命令审计：一次 TargetClosed 自旋实测 5 秒
+# 几百条，全记会把真正的 stop/start 挤出轮转窗口。它们的**失败**照记。
+READ_ONLY_METHODS = frozenset({"health", "get_debug_settings", "get_browser_state",
+                             "get_playback_state"})
+# 读观看档案失败的采样限速：这条面包屑跑在每一拍/每个 get_browser_state 上
+VIEWING_PROFILE_ERROR_INTERVAL_SECONDS = 5.0
 
 
 def browser_fullscreen_state(page: Page) -> dict[str, Any]:
@@ -127,9 +257,14 @@ def ensure_browser_fullscreen(page: Page) -> dict[str, Any]:
         geometry = measure_browser_fullscreen(target.hwnd)
     except (OSError, PlaywrightError, RuntimeError) as exc:
         return {"entered": False, "reason": exc.__class__.__name__}
-    entered = bool(window.foreground and after["innerHeight"] - before["innerHeight"] >= 60
-                   and not after["documentFullscreen"])
-    return {"entered": entered, "already": False, "before": before, "after": after,
+    # 尺寸增量是**事实**，前台只是发送前提：真实输入只发给了那个 hwnd，`focus_unique_chrome_window`
+    # 返回非 None 说明它当时确实在前台。拍快照的瞬间前台已经切给别人（实测用户在切换窗口）
+    # 不能把已经生效的 F11 判成失败——旧判据会因此报 422 `fullscreen_failed`，把一次好开窗废掉。
+    # 反过来，尺寸没涨就仍然是失败：那才是真的没进全屏。
+    height_gain = after["innerHeight"] - before["innerHeight"]
+    entered = bool(height_gain >= 60 and not after["documentFullscreen"])
+    return {"entered": entered, "already": False, "height_gain": height_gain,
+            "foreground": window.foreground, "before": before, "after": after,
             "window": window.to_dict(), "geometry": geometry}
 
 
@@ -171,6 +306,14 @@ class CommandEnvelope:
 
     command: dict[str, Any]
     reply: queue.Queue[dict[str, Any]]
+    # 命令审计上下文：入队时刻、来源、入队前状态、前面还有几条、调用方是否已放弃。
+    # 实测 2026-11-12：`monitor_started` 后 1.25 秒的 `monitor_stopped` 就是一条
+    # 在慢 start 期间入队、start 结束后才执行的 stop —— waited_ms 是唯一证据。
+    queued_at: float | None = None
+    client: str | None = None
+    state_before: str | None = None
+    queued_behind: int = 0
+    timed_out: bool = False
 
 
 class WorkerState(str, Enum):
@@ -182,24 +325,30 @@ class WorkerState(str, Enum):
     ENDED = "ended"
 
 
-class CommandError(Exception):
-    """可预期的协议或播放状态错误。"""
-
-    def __init__(self, code: str, message: str, details: dict[str, Any] | None = None) -> None:
-        """构造可预期错误：code 进入协议 error.code，message 为人类可读描述，
-        details 为可选的结构化上下文（如页面列表、可选值）。"""
-        super().__init__(message)
-        self.code = code
-        self.details = details or {}
-
-
-class OperationCancelled(Exception):
-    """C++ 在播放启动或监控期间请求了 stop_monitor。"""
-
-
 def utc_now() -> str:
     """返回当前 UTC 时间的 ISO 8601 字符串，用于协议消息的时间戳。"""
     return datetime.now(timezone.utc).isoformat()
+
+
+def _state_name(state: Any) -> str | None:
+    """把 WorkerState 枚举（或已是字符串/None）统一成字符串，供审计日志落盘。"""
+    if state is None:
+        return None
+    value = getattr(state, "value", state)
+    return str(value)
+
+
+def paused_of_state(provider: Provider, state: dict[str, Any] | None) -> bool | None:
+    """从播放器快照读 ``paused``：``True``/``False``，读不到正片才是 ``None``。
+
+    读不到必须与「在播」区分开：把未知当 False 会让落点判据在两个方向上都说假话
+    （参见 failures.md 的 F-probe-silent）。
+    """
+    feature = provider.feature_state(state)
+    if feature is None:
+        return None
+    paused = feature.get("paused")
+    return None if paused is None else bool(paused)
 
 
 class PlaybackWorker:
@@ -211,6 +360,131 @@ class PlaybackWorker:
     fullscreen_restore_attempts: int = 0
     # 上一条非阻断性页面文案（只在文案变化时发 content_notice，避免每拍刷事件）
     last_content_notice: str | None = None
+    # 片尾候选状态（仅 ``provider.end_candidate`` 站点）：类属性兼容测试里绕过
+    # ``__init__`` 的 ``__new__`` 构造，与上面几个会话级字段同一做法。
+    end_candidate: dict[str, Any] | None = None
+    # 候选额度已用尽：本集内不再探确认（否则会「试 3 拍→升级 1 拍」反复循环，
+    # 把真正的播放器丢失拖成几倍时长才报）。重开监控或正片恢复后清除。
+    end_candidate_exhausted: bool = False
+    # 连续单集：片尾切集的状态机（agent/episode_continuity.py），
+    # 与清单读取用的季页地址
+    episodes: Any = None
+    season_url: str | None = None
+    # 核心线程的 ident：命令超时时用它取卡住位置的回溯（只读，不打断线程）
+    thread_ident: int | None = None
+    # 调试日志路径：``__init__`` 会覆盖它；类级默认值给的是 ``__new__`` 构造的测试
+    # 路径（没有 __init__）。缺省时必须能静默降级——``event()`` 现在也写调试日志，
+    # 而它跑在监控拍的关铬路径上，不能因为「没有日志文件」把事件发出去这件事弄挂。
+    debug_log_path: Path | None = None
+    # 事件日志路径（常开）：未设置时同样静默降级，理由同上
+    event_log_path: Path | None = None
+    # 命令审计与故障日志路径（均常开）：同样允许缺失
+    requests_log_path: Path | None = None
+    faults_log_path: Path | None = None
+    # 读观看档案失败的限速状态（见 ``_note_viewing_profile_failure``）
+    viewing_profile_error_at: float = 0.0
+    viewing_profile_error_count: int = 0
+
+    @property
+    def state(self) -> WorkerState:
+        return self._state
+
+    @state.setter
+    def state(self, value: WorkerState) -> None:
+        lock = getattr(self, "_browser_snapshot_lock", None)
+        if lock is None:
+            self._state = value
+            return
+        with lock:
+            self._state = value
+            if self._browser_snapshot is not None:
+                self._browser_snapshot["state"] = value.value
+
+    @property
+    def monitoring(self) -> bool:
+        return self._monitoring
+
+    @monitoring.setter
+    def monitoring(self, value: bool) -> None:
+        lock = getattr(self, "_browser_snapshot_lock", None)
+        if lock is None:
+            self._monitoring = value
+            return
+        with lock:
+            self._monitoring = value
+            if self._browser_snapshot is not None:
+                self._browser_snapshot["monitoring"] = value
+
+    # ---- 单集记录状态（PlaybackRecord）：推导层每拍产出新副本，worker 只持有当前份 ----
+
+    @property
+    def record(self) -> PlaybackRecord:
+        """当前内容的记录状态；懒建以兼容绕过 ``__init__`` 的 ``__new__`` 测试路径。"""
+        record = self.__dict__.get("_record")
+        if record is None:
+            record = self._record = PlaybackRecord()
+        return record
+
+    @record.setter
+    def record(self, value: PlaybackRecord) -> None:
+        self._record = value
+
+    # 下面六个是历史散装字段的属性别名（测试与旧调用点仍按原名读写）：真正的状态
+    # 只存在 ``record`` 里，由 ``derive`` 的副本语义统一更新。
+
+    @property
+    def content_id(self) -> str | None:
+        return self.record.content_id
+
+    @content_id.setter
+    def content_id(self, value: str | None) -> None:
+        self.record.content_id = value
+
+    @property
+    def last_position(self) -> float | None:
+        return self.record.last_position
+
+    @last_position.setter
+    def last_position(self, value: float | None) -> None:
+        record = self.record
+        record.last_position = value
+        # 门控推进以 best_position 为门（见 PlaybackRecord.best_position），外部直接
+        # 写 last 的路径（seek 命令/停滞复核）必须同步抬高 best，维持 best >= last。
+        if value is not None and (record.best_position is None
+                                  or value > record.best_position):
+            record.best_position = value
+
+    @property
+    def last_duration(self) -> float | None:
+        return self.record.last_duration
+
+    @last_duration.setter
+    def last_duration(self, value: float | None) -> None:
+        self.record.last_duration = value
+
+    @property
+    def last_advance_at(self) -> float | None:
+        return self.record.last_advance_at
+
+    @last_advance_at.setter
+    def last_advance_at(self, value: float | None) -> None:
+        self.record.last_advance_at = value
+
+    @property
+    def stall_samples(self) -> int:
+        return self.record.stall_samples
+
+    @stall_samples.setter
+    def stall_samples(self, value: int) -> None:
+        self.record.stall_samples = value
+
+    @property
+    def paused_head_samples(self) -> int:
+        return self.record.paused_head_samples
+
+    @paused_head_samples.setter
+    def paused_head_samples(self, value: int) -> None:
+        self.record.paused_head_samples = value
 
     def __init__(
         self,
@@ -224,6 +498,8 @@ class PlaybackWorker:
         self.stderr = stderr
         self.on_event = on_event
         self.commands: queue.Queue[CommandEnvelope | dict[str, Any] | None] = queue.Queue()
+        self._browser_snapshot_lock = threading.Lock()
+        self._browser_snapshot: dict[str, Any] | None = None
         self.runtime_ready = threading.Event()
         self.startup_error: str | None = None
         self.cancel_requested = threading.Event()
@@ -246,19 +522,31 @@ class PlaybackWorker:
         self.sample_interval_seconds = DEFAULT_SAMPLE_INTERVAL_SECONDS
         self.next_sample_at: float | None = None
         self.target_url: str | None = None
-        self.last_position: float | None = None
-        # 停滞判据的时间基准（与 provider.stall_window_seconds 配合）
-        self.last_advance_at: float | None = None
-        self.stall_samples = 0
+        # 单集记录状态（content_id/位置/时长/门控/时钟/计数）：状态机重构第二步起
+        # 收编为 PlaybackRecord，monitor_tick 每拍交给推导层 derive 出新副本。
+        self.record = PlaybackRecord()
+        # 片尾候选（仅 ``provider.end_candidate`` 站点）：正片消失/收起时先确认是否已进入
+        # 预期下一集。纯内部状态，没有对外事件；转换记录进调试日志（force=True）。
+        self.end_candidate: dict[str, Any] | None = None
+        self.end_candidate_exhausted = False
         self.last_observed_status: str | None = None
+        # 拉取通道的事件镜像（GET /v1/sessions/{id} 的 data.last_event）
+        self.last_event: dict[str, Any] | None = None
+        self.event_seq = 0
         self.recovery_history: list[dict[str, Any]] = []
         self.detail_url: str | None = None
+        self.episodes = EpisodeContinuity()
+        self.season_url: str | None = None
+        self.content_id: str | None = None
         self.network_failures: list[dict[str, Any]] = []
         self._network_observer_page: Page | None = None
         self.recovery_store = RecoveryStore()
         self.recovery_owner = "host"
         self.debug_enabled = False
         self.debug_log_path = default_debug_log_path()
+        self.event_log_path = default_event_log_path()
+        self.requests_log_path = default_requests_log_path()
+        self.faults_log_path = default_faults_log_path()
 
     def emit(self, payload: dict[str, Any]) -> None:
         """stdout 是机器协议通道，任何日志都必须走 stderr。"""
@@ -294,23 +582,139 @@ class PlaybackWorker:
             return safe_url(value)
         return value
 
-    def debug(self, event: str, **data: Any) -> None:
-        """未开调试时零开销直接返回；开启则把事件追加写入调试日志（JSONL），
-        写失败只记 stderr，不影响自动化。"""
-        if not getattr(self, "debug_enabled", False):
-            return
+    def _append_log_line(self, path: Path | None, payload: dict[str, Any],
+                         kind: str) -> None:
+        """向某个 JSONL 审计文件追加一行；写失败只记 stderr（日志不得影响自动化）。
+
+        ``path is None`` 静默返回：``__new__`` 构造的测试路径没有 ``__init__``。
+        """
         try:
-            path = self.debug_log_path
-            path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"at": utc_now(), "event": event, "data": self._debug_value(data)}
-            with path.open("a", encoding="utf-8") as output:
-                output.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+            append_jsonl(path, payload)
         except OSError as exc:
-            self.log(f"debug log write failed: {exc.__class__.__name__}")
+            self.log(f"{kind} write failed: {exc.__class__.__name__}")
+
+    def debug(self, event: str, *, force: bool = False, **data: Any) -> None:
+        """未开调试时零开销直接返回；开启则把事件追加写入调试日志（JSONL），
+        写失败只记 stderr，不影响自动化。
+
+        ``force=True`` 用于故障取证（如命令超时时的线程栈）：那种时候调试开关本身
+        可能是关的，而事后唯一能看的就剩日志文件。
+        """
+        if not force and not getattr(self, "debug_enabled", False):
+            return
+        self._append_log_line(
+            self.debug_log_path,
+            {"at": utc_now(), "event": event, "data": self._debug_value(data)},
+            "debug log",
+        )
+
+    def record_event(self, event: str, data: dict[str, Any]) -> None:
+        """把即将上报的事件追加进事件日志（常开，不受 /v1/debug 开关影响）。
+
+        “宿主到底收到哪条事件”只能从上报侧固定下来：调试日志是 Agent 视角的采样，
+        callback 是否投递成功也不在那里。心跳只记轻量版（不带 snapshot）：同一拍的
+        完整快照已在 ``monitor_observation``，而心跳每 5 秒一条，带全量会每小时涨几 MB。
+        """
+        payload = data
+        if event == "playback_heartbeat" and "snapshot" in data:
+            payload = {key: value for key, value in data.items() if key != "snapshot"}
+            payload["snapshot_omitted"] = True
+        self._append_log_line(
+            self.event_log_path,
+            {"at": utc_now(), "session_id": getattr(self, "session_id", None),
+             "event": event, "data": self._debug_value(payload)},
+            "event log",
+        )
+
+    def record_request(self, method: Any, params: Any, *, ok: bool,
+                       error: dict[str, Any] | None = None,
+                       queued_at: float | None = None,
+                       started_at: float | None = None,
+                       queued_behind: int = 0,
+                       client: str | None = None,
+                       state_before: Any = None, state_after: Any = None,
+                       timed_out: bool = False, suppressed: int = 0) -> None:
+        """把一条命令写进命令审计日志（常开，不受 /v1/debug 开关影响）。
+
+        这是「谁在什么时候发了 monitor/stop」的唯一落盘证据：HTTP 访问日志只进
+        stderr，冻结成 exe 后就是宿主的管道（实测 2026-11-12 那次什么都没留下）。
+        ``origin`` 区分宿主与 Agent 自己的恢复动作（Agent 命令带 ``_agent_recovery``），
+        ``client`` 是 TCP 来源。``waited_ms`` 是入队到开始执行的等待：Worker 单线程，
+        一段慢 start 会把后面的 stop 压住，那个差值就是“刚 start 就 stop”的成因。
+        ``timed_out`` 表示调用方已放弃等待；同一请求因此可能先有一条 ``executed=false``
+        的超时行、后有一条 ``executed=true`` 的实际执行行（命令终究被核心线程取到）。
+        ``suppressed`` 是这段时间里被限速压掉的同类只读失败条数（不丢信息，只丢重复）。
+        """
+        now = time.monotonic()
+        if started_at is None:
+            waited_ms = None if queued_at is None else round((now - queued_at) * 1000, 1)
+            duration_ms = None
+        else:
+            waited_ms = None if queued_at is None else round((started_at - queued_at) * 1000, 1)
+            duration_ms = round((now - started_at) * 1000, 1)
+        self._append_log_line(
+            getattr(self, "requests_log_path", None),
+            {
+                "at": utc_now(),
+                "method": method,
+                "ok": ok,
+                "error": (error or {}).get("code"),
+                "executed": started_at is not None,
+                "timed_out": timed_out,
+                "client": client,
+                "origin": ("agent" if isinstance(params, dict) and params.get("_agent_recovery")
+                           else "host"),
+                "params": summarize_params(params),
+                "state_before": _state_name(state_before),
+                "state_after": _state_name(state_after),
+                "monitoring_after": getattr(self, "monitoring", None),
+                "queued_behind": queued_behind,
+                "suppressed": suppressed,
+                "waited_ms": waited_ms,
+                "duration_ms": duration_ms,
+            },
+            "requests log",
+        )
+
+    def record_fault(self, event: str, **data: Any) -> None:
+        """把一次故障写进故障日志（常开，不受 /v1/debug 开关影响）。
+
+        只放「程序无法自行继续」或「现场已被破坏」的时刻：播放中断、人工介入、
+        命令失败/超时、未捕获线程异常、Worker 启动失败。调试日志是采样，会被
+        自旋洪水轮转掉；这份的量级是「一次事故几十行」，所以留得住。
+
+        调用方传入的字段排后面：重名时以 Worker 自己的会话事实为准（``setdefault``），
+        否则一个同名参数会直接抛 ``TypeError``，把故障路径变成第二次故障。
+        """
+        record: dict[str, Any] = {
+            "at": utc_now(),
+            "event": event,
+            "session_id": getattr(self, "session_id", None),
+            "provider": getattr(getattr(self, "provider", None), "id", None),
+            "state": _state_name(getattr(self, "state", None)),
+            "target_url": safe_url(getattr(self, "target_url", None)),
+            "detail_url": safe_url(getattr(self, "detail_url", None)),
+        }
+        for key, value in self._debug_value(data).items():
+            record.setdefault(key, value)
+        self._append_log_line(getattr(self, "faults_log_path", None), record, "faults log")
 
     def get_debug_settings(self) -> dict[str, Any]:
-        """返回调试开关状态与日志路径，供 /v1/debug GET 查看。"""
-        return {"enabled": self.debug_enabled, "log_path": str(self.debug_log_path)}
+        """返回调试开关与四份日志的路径，供 /v1/debug GET 查看。
+
+        ``event_log_path`` / ``requests_log_path`` / ``faults_log_path`` 始终有值且
+        不受开关影响：事件、命令与故障都是常开的审计轨迹。``log_rotation_*`` 是
+        四份日志共用的轮转上限（超过就滚成 ``.1``/``.2``，不删现场）。
+        """
+        requests_log_path = getattr(self, "requests_log_path", None)
+        faults_log_path = getattr(self, "faults_log_path", None)
+        return {"enabled": self.debug_enabled, "log_path": str(self.debug_log_path),
+                "event_log_path": str(self.event_log_path) if self.event_log_path else None,
+                "event_log_enabled": True,
+                "requests_log_path": str(requests_log_path) if requests_log_path else None,
+                "faults_log_path": str(faults_log_path) if faults_log_path else None,
+                "log_rotation_bytes": MAX_FILE_BYTES,
+                "log_rotation_backups": BACKUP_COUNT}
 
     def set_debug(self, params: dict[str, Any]) -> dict[str, Any]:
         """开启/关闭调试日志；enabled 非布尔时抛 invalid_debug_enabled，
@@ -363,7 +767,25 @@ class PlaybackWorker:
         self.emit(self._result_payload(request_id, ok=ok, data=data, error=error))
 
     def event(self, event: str, **data: Any) -> None:
-        """发出一条带当前 session_id 的事件消息（type=event，会触发 on_event）。"""
+        """发出一条带当前 session_id 的事件消息（type=event，会触发 on_event）。
+
+        除心跳外都往调试日志落一条 ``event_emitted``（``force=True``，调试开关关着也写）：
+        宿主只拿得到 callback，事后审计只剩这份日志。实测就吃过这个亏——
+        ``next_episode_ready`` 到底发没发过，从 ``playback-debug.log`` 里无法证实。
+        心跳不落（每 5 秒一条，纯噪声）。
+        """
+        # ``browser_opened`` 的载荷来自 ``_browser_data()``，自带一份 ``last_event``：
+        # 不剔除就会在镜像里套自己一层，推送体也随之多出一个陈旧副本。
+        data.pop("last_event", None)
+        if event != "playback_heartbeat":
+            self.debug("event_emitted", force=True, name=event, payload=data)
+        self.record_event(event, data)
+        # 同一份载荷镜像给拉取通道，宿主只轮询时字段名与推送体一致
+        self.event_seq = getattr(self, "event_seq", 0) + 1
+        self.last_event = {"event": event, "event_seq": self.event_seq,
+                           "at": utc_now(), **data}
+        # 切集可能阻塞整轮监控，不能等监控拍结束才发布事件。
+        self._publish_browser_state()
         self.emit({"type": "event", "event": event, "session_id": self.session_id, **data})
 
     def start_runtime(self) -> None:
@@ -387,10 +809,46 @@ class PlaybackWorker:
                 pages.append({"url": page.url, "title": "<navigating>"})
         return pages
 
+    def _viewing_profile(self, context: BrowserContext | None = None) -> str | None:
+        """读观看档案指纹；读不到（含临时读失败）返回 None，**绝不抛出**。
+
+        ``ctx.cookies()`` 会因为 context 关闭/导航失败而抛 ``PlaywrightError``，而调用点
+        在监控拍、中断收口与 ``get_browser_state`` 上：一次瞬时读失败不该让整轮监控或
+        整个核心线程结束（9 月实测过一次：``_monitor_record → viewing_profile →
+        ctx.cookies()`` 抛错打死核心线程，宿主侧表现为「exe 直接关闭」）。
+        """
+        ctx = self.context if context is None else context
+        if ctx is None:
+            return None
+        try:
+            return viewing_profile(ctx)
+        except PlaywrightError as exc:
+            self._note_viewing_profile_failure(exc)
+            return None
+
+    def _note_viewing_profile_failure(self, exc: Exception) -> None:
+        """读档案失败的采样限速：5 秒一条，期间的条数只累计。
+
+        实测（2026-11-12）：浏览器目标被关掉后宿主自旋轮询 `get_browser_state`，
+        这条面包屑在 5 秒里刷出几百行，把调试日志顶成了只剩它一种事件，
+        真正的故障现场（stop 来源、超时栈前后发生了什么）全部被轮转掉。
+        """
+        now = time.monotonic()
+        repeated = getattr(self, "viewing_profile_error_count", 0) + 1
+        since_last = now - getattr(self, "viewing_profile_error_at", 0.0)
+        if since_last < VIEWING_PROFILE_ERROR_INTERVAL_SECONDS:
+            self.viewing_profile_error_count = repeated
+            return
+        self.viewing_profile_error_at = now
+        self.viewing_profile_error_count = 0
+        self.debug("viewing_profile_unreadable", error=exc.__class__.__name__,
+                   suppressed=repeated - 1,
+                   interval_seconds=VIEWING_PROFILE_ERROR_INTERVAL_SECONDS)
+
     def _browser_data(self) -> dict[str, Any]:
         """汇总当前会话快照：session/状态/provider/窗口/页面列表/观看 profile，
         作为多数命令返回值与 browser_opened 事件的公共部分。"""
-        return {
+        data = {
             "session_id": self.session_id,
             "state": self.state.value,
             "provider": self.provider.id,
@@ -403,7 +861,137 @@ class PlaybackWorker:
             "window_placement": self.window_placement,
             "fullscreen_requested": self.fullscreen_requested,
             "fullscreen": self.fullscreen,
-            "viewing_profile": viewing_profile(self.context) if self.context else None,
+            "viewing_profile": self._viewing_profile(),
+            "last_event": getattr(self, "last_event", None),
+        }
+        lock = getattr(self, "_browser_snapshot_lock", None)
+        if lock is not None and self.context is not None:
+            with lock:
+                self._browser_snapshot = {**copy.deepcopy(data), "snapshot_at": utc_now()}
+        return data
+
+    def _publish_browser_state(self) -> None:
+        lock = getattr(self, "_browser_snapshot_lock", None)
+        if lock is None:
+            return
+        with lock:
+            if self.context is None:
+                self._browser_snapshot = None
+            elif self._browser_snapshot is not None:
+                # 缓存快照只在命令里整体重建，而心跳与片尾切集都发生在两次命令之间
+                self._browser_snapshot.update(
+                    state=self.state.value, monitoring=self.monitoring,
+                    last_event=getattr(self, "last_event", None))
+
+    def cached_browser_state(self, request_id: str, session_id: str) -> dict[str, Any]:
+        with self._browser_snapshot_lock:
+            snapshot = copy.deepcopy(self._browser_snapshot)
+        if not self.runtime_ready.is_set():
+            error = CommandError("worker_not_ready", "Playwright runtime has not started.")
+        elif snapshot is None:
+            error = CommandError("browser_not_open", "Open the browser before sending this command.")
+        elif session_id != snapshot["session_id"]:
+            error = CommandError("unknown_session", "session_id does not match the active browser session.")
+        else:
+            return self._result_payload(request_id, ok=True, data=snapshot)
+        return self._result_payload(request_id, ok=False, error=error)
+
+    def _recovery_page(self, context: BrowserContext) -> Page:
+        """恢复导航用的页面：优先本会话页，否则取第一个标签页（历史行为）。"""
+        return self.page if self.page is not None and not self.page.is_closed() \
+            else (context.pages[0] if context.pages else context.new_page())
+
+    def _identify_selection(self, page: Page) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """关掉残留播放器后识别用户当前选择；返回（身份, 证据）。
+
+        用户要求：即使已经手动播放，也要关播播放器回详情页确认播放信息再重新播放。
+        Prime 的播放器是覆盖层，身份以详情页为准，所以先 ``Escape`` 收掉它；
+        Netflix 的 ``/watch/<id>`` 本身就是身份（``close_before_identify=False``），
+        不关播放器，否则会丢掉当前进度。解析不出就是 None（调用方必须拒绝启动）。
+        """
+        provider = self.provider
+        feature = provider.feature_state(provider.read_state(page))
+        played_before = bool(feature is not None and feature.get("size") != "0x0"
+                             and (feature.get("t") or 0) > 0)
+        evidence: dict[str, Any] = {
+            "played_before": played_before,
+            "duration_before": provider.duration_of(feature) if feature is not None else None,
+        }
+        close_error: dict[str, Any] | None = None
+        if provider.close_before_identify and feature is not None \
+                and feature.get("size") != "0x0":
+            close_error = self._try_close_player(page)
+            page.wait_for_timeout(2_500)
+        selection = provider.identify_selection(page)
+        evidence["page_url"] = safe_url(page.url)
+        evidence["player_closed"] = close_error is None
+        if close_error is not None:
+            evidence["player_close_error"] = close_error
+            # force=True：这是「辅助动作失败但识别成功」的唯一记录。调试开关关着也要留，
+            # 否则以后分不清「覆盖层本来就没开」与「关不掉但身份读到了」。
+            self.debug("player_close_skipped", force=True,
+                       reason=close_error.get("code"), message=close_error.get("message"),
+                       details=close_error.get("details"))
+        # 默认不落盘；/v1/debug 开启后才能在 playback-debug.log 里人工复盘。
+        self.debug("selection_identified", selection=selection, evidence=evidence)
+        return selection, evidence
+
+    def _verify_selection(self, page: Page, started: dict[str, Any],
+                          selection: dict[str, Any],
+                          evidence: dict[str, Any]) -> dict[str, Any]:
+        """确认「重新播的」仍是启动前识别的那一集；不一致必须拒绝启动。
+
+        主判据是落地 URL 的集 ID。时长基线是第二条证据，但**不是与详情页无关的**：
+        详情页在点播放前就预挂着 dur 与正片一致的 0x0 元素（实测 Reacher 未播放时
+        也读到 3021s），所以它只能发现「重播到了另一集」，不能单独证明用户手点过哪一集。
+        """
+        provider = self.provider
+        landed_url = safe_url(page.url)
+        identity_of = provider.page_identity
+        landed_id = identity_of(landed_url) if identity_of is not None else None
+        expected_id = selection.get("detail_id")
+        if expected_id is not None and landed_id is None:
+            raise CommandError(
+                "selection_landing_unverified",
+                "Could not read the landed title identity, so the selected episode is unverified.",
+                {"selection": selection, "landed_url": landed_url},
+            )
+        if expected_id is not None and landed_id != expected_id:
+            raise CommandError(
+                "selection_landing_mismatch",
+                "Playback landed on a different title than the one selected on the detail page.",
+                {"expected_detail_id": expected_id, "landed_detail_id": landed_id,
+                 "selection": selection, "landed_url": landed_url},
+            )
+        feature = provider.feature_state(started)
+        duration = provider.duration_of(feature) if feature is not None else None
+        baseline = evidence.get("duration_before")
+        duration_consistent: bool | None = None
+        if baseline and duration:
+            duration_consistent = abs(float(baseline) - float(duration)) <= 1.0
+            if not duration_consistent:
+                raise CommandError(
+                    "selection_duration_mismatch",
+                    "Playback duration does not match what was playing before the restart.",
+                    {"duration_before": baseline, "duration_after": duration,
+                     "selection": selection},
+                )
+        # 关播放器是辅助动作（2026-11-14）：关不掉但身份读到了仍会继续启动，此时必须把这件事
+        # 随 metadata.selection 带出去，否则调用方分不清「覆盖层本来就没开」与「关不掉但认到了」。
+        close_error = evidence.get("player_close_error") or {}
+        close_details = close_error.get("details") or {}
+        return {
+            **selection,
+            "landed_detail_id": landed_id,
+            "duration_before": baseline,
+            "duration_after": duration,
+            "duration_consistent": duration_consistent,
+            "played_before": evidence.get("played_before"),
+            "player_close_skipped": bool(close_error),
+            **({"player_close_error": {"code": close_error.get("code"),
+                                       "attempts": close_details.get("attempts"),
+                                       "dom": close_details.get("dom")}}
+               if close_error else {}),
         }
 
     def _selected_detail_page(self) -> Page:
@@ -450,8 +1038,11 @@ class PlaybackWorker:
         session_id = self.session_id
         had_browser = context is not None
         self.context = None
+        self._publish_browser_state()
         self.page = None
         self.browser = None
+        # 会话结束后恢复宽匹配（下个会话可能在另一个浏览器里开）。
+        set_browser_executable(None)
         self.launch_mode = None
         self.display_target = None
         self.window_placement = None
@@ -462,12 +1053,22 @@ class PlaybackWorker:
         self.provider = get_provider(DEFAULT_PROVIDER)
         self.target_url = None
         self.detail_url = None
+        self.started_episode_label = None
+        # 起播时的集入口地址（hero 反查结果）：片尾切集的身份锚点，必须在
+        # 「片尾前」取值——hero 到片尾已翻到下一集（见 pv_episodes.advance_episode）
+        self.started_episode_entry_url: str | None = None
+        self._episode_state().reset()
+        self.season_url = None
+        self.record = PlaybackRecord()
         self.network_failures = []
         self._network_observer_page = None
-        self.last_position = None
-        self.stall_samples = 0
+        self.end_candidate = None
+        self.end_candidate_exhausted = False
         self.last_observed_status = None
         self.recovery_history = []
+        # 清掉旧会话镜像：_browser_data 早于 browser_opened 调用，否则新会话会先带上它
+        self.last_event = None
+        self.event_seq = 0
         self.state = WorkerState.IDLE
         if context is not None:
             try:
@@ -512,10 +1113,11 @@ class PlaybackWorker:
                 "display_target must select either the primary or secondary display.",
                 {"choices": list(DISPLAY_TARGETS)},
             )
-        fullscreen = params.get("fullscreen", False)
+        fullscreen = params.get("fullscreen", DEFAULT_FULLSCREEN)
         if not isinstance(fullscreen, bool):
             raise CommandError("invalid_fullscreen", "fullscreen must be a boolean.")
         fullscreen_result: dict[str, Any] | None = None
+        opening_fullscreen: dict[str, Any] | None = None
         # 默认窗口模式按 provider 取：aws 保持历史的 app，hbo 只有 web。
         # 否则 hbo 调用方不传 launch_mode 会拿到一个「app 不被支持」的误导性错误。
         requested_mode = params.get("launch_mode")
@@ -561,6 +1163,10 @@ class PlaybackWorker:
         entry_url = self._entry_url(provider, params.get("url"))
         if self.playwright is None:
             raise CommandError("worker_not_ready", "Playwright runtime has not started.")
+        # 窗口身份只认本进程启动的那个浏览器：用户自己的另一个浏览器停在同一个站时，
+        # 标题子串会碰撞（实测：自动化 Edge + 用户 Chrome 都含 “Netflix”）→ 身份不唯一，
+        # 落位与 F11 全部安全拒绝。
+        set_browser_executable(browser_executable_for(browser))
         context = launch(
             self.playwright,
             browser=browser,
@@ -580,6 +1186,11 @@ class PlaybackWorker:
                     placement,
                 )
             if fullscreen:
+                # **先等播放器壳就绪，再按 F11**：F11 是真实输入，它给出的
+                # transient activation 只活约 5 秒，而元素接口（不碰鼠标的全屏路线）
+                # 必须在这段窗口内调出去。旧顺序把「等页面 ready」放在中间，实测
+                # 3 次里有 1-2 次窗口已过 → `not granted` → 退回会移动鼠标的真实点击。
+                self._wait_player_shell(page, provider)
                 # 窗口刚落位就紧跟 F11：人工选片阶段也应在全屏窗口里进行，而这个会话级
                 # 意图会被 monitor/start 继承，调用方不需要再传一次。
                 fullscreen_result = ensure_browser_fullscreen(page)
@@ -589,6 +1200,14 @@ class PlaybackWorker:
                         "Could not enter browser F11 fullscreen.",
                         fullscreen_result,
                     )
+                # 播放器层全屏必须在**这里**做，不能等 _wait_page_ready 之后：那次等待是
+                # 「正片 ready」，实测要十几秒，而 F11 给的真实用户手势只活约 5 秒——
+                # 窗口一过，元素接口就报 not granted，只能退到会移动鼠标的真实点击
+                # （实测光标被挪到按钮中心）。目标页给播放器壳一点轮询预算，非目标页不等。
+                opening_ready = provider.is_target_url(page.url) if page.url else False
+                opening_fullscreen = self._player_fullscreen(
+                    page, provider, True,
+                    wait_ms=PLAYER_FULLSCREEN_TAIL_MS if opening_ready else 0)
             self._wait_page_ready(page, provider)
         except Exception:
             context.close()
@@ -605,6 +1224,18 @@ class PlaybackWorker:
         self.fullscreen_restore_attempts = 0
         self.provider = provider
         self.session_id = f"{provider.id}-{uuid4()}"
+        # Netflix：控件浮层从开窗就抑制（人工选片/直接自播阶段也不出现进度条）。
+        # 放在这里而不是等 monitor/start：``/watch/<id>`` 会自播，播放器出现得比
+        # monitor/start 早得多，晚注入等于让人看一整段进度条。
+        # 抑制**不会**阻碍后面的全屏按钮点击（``opacity:0`` 不改变命中测试，实机已取证），
+        # 所以这里不需要为了点击留窗口。
+        self._set_overlay_hidden(page, True)
+        if fullscreen and opening_fullscreen is not None:
+            # 开窗时已经在 F11 的 activation 窗口里试过（见上），这里只把结果记账：
+            # 成功就是 element_api，跳过就是首页/目录页（等 monitor/start 再补）。
+            if fullscreen_result is not None:
+                self.fullscreen = {**fullscreen_result,
+                                   "player_fullscreen": opening_fullscreen}
         self.state = WorkerState.BROWSER_OPEN
         self.cancel_requested.clear()
         data = self._browser_data()
@@ -662,19 +1293,31 @@ class PlaybackWorker:
         return requested
 
     def _wait_for_advance(self, page: Page, attempts: int = 20,
-                          minimum_duration: float | None = None) -> dict[str, Any]:
-        """等待正片推进，并把 Prime 播放器切换期的空探针视为暂态。"""
+                          minimum_duration: float | None = None,
+                          page_only: bool = False) -> dict[str, Any]:
+        """等待正片推进，并把 Prime 播放器切换期的空探针视为暂态。
+
+        ``page_only=True`` 只认传入页：启动前已识别了身份，就不能再因为另一个标签页
+        在播而改判（那等于把监控交给另一部剧）。
+
+        等待期间正片持续暂停时主动补恢复（有界）：Prime 的站点控制器会把程序化的
+        ``play()`` 重新按回暂停（实测 2026-11：resume 报了 ok，57 秒里 19 个采样全部
+        paused=true，直到人工取消暂停才继续）。只等不补会把 60 秒预算耗尽成
+        ``playback_did_not_advance``，而现场只是一个可修复的暂停态。
+        """
         provider = self.provider
         previous: float | None = None
         latest: dict[str, Any] | None = None
         unreadable_samples = 0
         observed_pages: list[str] = []
         best_position: float | None = None
+        resume_attempts = 0
         for attempt in range(attempts):
             if self.cancel_requested.is_set():
                 raise OperationCancelled()
             context_pages = self.context.pages if self.context is not None else []
-            candidates = [page, *[candidate for candidate in context_pages if candidate is not page]]
+            candidates = [page] if page_only else \
+                [page, *[candidate for candidate in context_pages if candidate is not page]]
             for candidate in candidates:
                 if candidate.is_closed():
                     continue
@@ -690,6 +1333,16 @@ class PlaybackWorker:
                 self.page = candidate
                 page = candidate
                 feature = provider.feature_state(state)
+                # 先读后补：持续暂停的可见正片在这里再推一次（有界）。禁盲 toggle 的
+                # 规则仍然成立——只在读到 paused=true 时才推。
+                if (feature is not None and feature.get("paused")
+                        and feature.get("size") != "0x0"
+                        and resume_attempts < STARTUP_RESUME_ATTEMPTS):
+                    resume_attempts += 1
+                    self.debug("startup_resume", attempt=resume_attempts,
+                               position=provider.time_of(state))
+                    with self.automation_log_to_stderr():
+                        self._set_playback_state(candidate, True)
                 # 位置必须用 provider.time_of：Disney+ 的 feature["t"] 是恒为 20 的
                 # currentTime（实测），用它判「是否推进」永远不成立（monitor/start 报 422）。
                 # time_of 对 aws/hbo/netflix 与 feature["t"] 等价（aws 读 featurePlayer.time）。
@@ -739,7 +1392,13 @@ class PlaybackWorker:
         """
         provider = self.provider
         feature = provider.feature_state(initial)
-        if feature is not None and feature.get("paused"):
+        # 播放器没真正打开的暂停元素不算「宿主留下的暂停态」：Prime 详情页在点播放前就
+        # 挂着一个 0x0、paused=true 的正片元素（dur 与正片一致），对它解除暂停只会起
+        # 一个不可见的音轨，监控随即 feature_player_missing（实测 Rings of Power T3
+        # 详情页直接 start）；在「不 await play()」修复之前，这里也是 operation_timeout
+        # 的入口：await 一个 ready=0 元素的 play() 可能永不 settle。0x0 一律去点入口。
+        visible_player = feature is not None and feature.get("size") != "0x0"
+        if visible_player and feature.get("paused"):
             # 宿主 pause（录制分段边界）留下的暂停态：机械性解除暂停（先读后按，
             # 禁盲 toggle）。这不是「续播位置」语义：from_start 随后会把位置砸回 0；
             # start_mode=resume 时它恰好就是站点原生续播。
@@ -753,17 +1412,17 @@ class PlaybackWorker:
                 )
             return {"action": "resume_paused_playback", "control": control}
         if not provider.auto_play:
-            # 该站点当前走人工点播放（HBO）：不碰页面，只确认正片真在推进。
-            # 注意不能说「没有播放入口」——HBO 详情页有稳定的 [data-testid=play_button]，
-            # 实测点击可启动正片；这里只是因为 auto_play 未启用而交给人工。
+            # auto_play 不控制暂停恢复或连续单集切集；HBO 的播放入口虽存在但未启用自动点击。
             if feature and not feature.get("paused") and (feature.get("t") or 0) > 0:
                 return {"action": "confirm_human_playback"}
             self.state = WorkerState.BROWSER_OPEN
+            episode_prepared = self._handles_episode_flow() and self._episode_state().prepared
             raise CommandError(
                 provider.no_trigger_error,
-                f"{provider.label} is waiting for a human to start playback: "
-                f"press play in the browser, then start the monitor again.",
+                f"{provider.label} did not confirm feature playback is advancing. "
+                f"Press play in the browser if nothing is playing, then start the monitor again.",
                 {"provider": provider.id, "status": initial.get("status"),
+                 "auto_play": provider.auto_play, "episode_prepared": episode_prepared,
                  "feature_player": feature},
             )
         if feature and not feature.get("paused") and (feature.get("t") or 0) > 0:
@@ -848,20 +1507,72 @@ class PlaybackWorker:
 
         saved_target = self.recovery_store.recovery_target(
             provider=self.provider.id,
-            viewing_profile=viewing_profile(context),
+            viewing_profile=self._viewing_profile(context),
         )
         self.debug("monitor_start_requested", state=self.state.value, start_mode=start_mode,
                    saved_target=saved_target)
+        provider = self.provider
+        selection: dict[str, Any] | None = None
+        selection_evidence: dict[str, Any] = {}
+        if provider.identify_selection is not None:
+            # 先认用户当前选择，再决定要不要用恢复目标：旧目标不得静默覆盖刚选的剧
+            # （实测：同一 provider/profile 下 pending 记录会无条件 goto 旧 detail_url，
+            # 于是「选 A 调 /start」会直接跳到 B 并开始监控）。
+            page = self._recovery_page(context) if saved_target is not None \
+                else self._selected_detail_page()
+            early = provider.read_state(page)
+            if early is not None and provider.is_signed_out(early):
+                # 身份门排在原来位置之前，这里要先保住 signed_out 语义：
+                # 登录页没有可识别的内容，报 identity_unknown 会误导宿主去选集。
+                self.state = WorkerState.BROWSER_OPEN
+                raise CommandError(
+                    "signed_out",
+                    f"The browser profile is not signed in to {provider.label}.",
+                    {"provider": provider.id},
+                )
+            selection, selection_evidence = self._identify_selection(page)
+            if selection is not None and saved_target is not None:
+                self.debug("recovery_target_ignored", selection=selection,
+                           saved_target=saved_target.get("detail_url"))
+                saved_target = None
         if saved_target is not None:
-            page = self.page if self.page is not None and not self.page.is_closed() \
-                else (context.pages[0] if context.pages else context.new_page())
+            page = self._recovery_page(context)
             page.goto(saved_target["detail_url"], wait_until="domcontentloaded", timeout=60_000)
             self._wait_page_ready(page, self.provider)
             self.recovery_store.mark_recovery_started(
-                provider=self.provider.id, viewing_profile=viewing_profile(context)
+                provider=self.provider.id, viewing_profile=self._viewing_profile(context)
             )
-        else:
+            if provider.identify_selection is not None:
+                selection, selection_evidence = self._identify_selection(page)
+        elif provider.identify_selection is None:
             page = self._selected_detail_page()
+        if provider.identify_selection is not None and selection is None:
+            # 识别不出（例：aws 从搜索结果页起播后退回 /search；netflix 停在 /browse）
+            # 就不许启动。auto_play=false 的站点保留原来的 manual_selection_required
+            # 语义（那是「还没选片/点播放」的信号，宿主已按它分支）。
+            # 覆盖层关不掉时错误码指它（真正拦住识别的是那层覆盖层），两份现场一起带出去。
+            self.state = WorkerState.BROWSER_OPEN
+            hints = ("Open the show's season page, pick an episode, play it briefly, then retry."
+                     if provider.auto_play
+                     else "Select a title and press play in the browser, then retry.")
+            close_error = selection_evidence.get("player_close_error") or {}
+            if close_error:
+                code = "player_not_closed"
+                message = str(close_error.get("message")
+                              or "The player overlay did not close and no selection was identified.")
+            else:
+                code = "selection_identity_unknown" if provider.auto_play \
+                    else provider.no_trigger_error
+                message = f"Could not identify what is selected. {hints}"
+            raise CommandError(
+                code,
+                message,
+                {"evidence": selection_evidence, "pages": self._page_list(),
+                 "auto_play": provider.auto_play,
+                 "episode_prepared": self._handles_episode_flow()
+                 and self._episode_state().prepared,
+                 **(close_error.get("details") or {})},
+            )
         placement = position_unique_chrome_window(page.title(), self.display_target or "primary")
         if not placement.get("ok"):
             raise CommandError(
@@ -878,8 +1589,8 @@ class PlaybackWorker:
         self._attach_network_observers(page)
         selected_detail_url = safe_url(page.url)
         self.state = WorkerState.STARTING
+        self._publish_browser_state()
         self.cancel_requested.clear()
-        provider = self.provider
         initial = provider.read_state(page)
         if initial is None:
             self.state = WorkerState.BROWSER_OPEN
@@ -892,39 +1603,117 @@ class PlaybackWorker:
                 {"provider": provider.id},
             )
 
-        action = self._decide_play_action(page, initial)
-
+        if selection is not None and self.season_url is not None:
+            identity_of = provider.page_identity
+            current_id = identity_of(selection.get("detail_url")) if identity_of else None
+            season_id = identity_of(self.season_url) if identity_of else None
+            if current_id is not None and season_id is not None and current_id != season_id:
+                # 上一轮片尾切集的季页属于别的剧：补做会再次把页面导到旧剧。
+                self.debug("episode_flow_discarded", season_url=self.season_url,
+                           selection=selection)
+                self._episode_state().reset()
         try:
-            started = self._wait_for_advance(page)
+            advanced = self._take_episode_flow(page)
+        except OperationCancelled:
+            self.state = WorkerState.BROWSER_OPEN
+            raise CommandError(
+                "start_cancelled", "Playback start was cancelled by stop_monitor.") from None
+        except CommandError:
+            self.state = WorkerState.BROWSER_OPEN
+            raise
+        if advanced:
+            # 内部切集已导航到下一集入口：页面事实与 detail_url 都必须跟着变
+            selected_detail_url = safe_url(page.url)
+            initial = provider.read_state(page)
+            if initial is None:
+                self.state = WorkerState.BROWSER_OPEN
+                raise CommandError(
+                    "page_navigating", "The next episode page is still loading. Try again shortly.")
+            if selection is not None and provider.page_identity is not None:
+                # 补做完的切集才是当前目标：沿用切集前的身份会把它重播回上一集。
+                # 切集已自带「入口 ID == 落地 ID」校验（pv_episodes._launch_entry），
+                # 这里只把身份换成落地页并降为 detail_page（不再重复导航）。
+                landed_page_id = provider.page_identity(selected_detail_url)
+                if landed_page_id is not None:
+                    selection = {
+                        **selection,
+                        "detail_id": landed_page_id,
+                        "detail_url": selected_detail_url,
+                        "entry_url": None,
+                        "source": "detail_page",
+                    }
+                    selection_evidence["after_episode_advance"] = True
+        else:
+            # 季页地址是下一集清单的读取点：记在人工/自动点播放之前
+            self.season_url = selected_detail_url
+
+        if selection is not None and provider.launch_selection is not None \
+                and selection.get("source") == "hero_inventory":
+            # 用户要求：确认身份后从该集入口重新起播，不点 hero（hero 会随最近观看翻转）。
+            with self.automation_log_to_stderr():
+                action = provider.launch_selection(page, selection)
+        else:
+            action = self._decide_play_action(page, initial)
+        # 本轮起播入口的文案是「播的是哪一集」的权威锚点：片尾时站点常已把下一集
+        # 挂出来、hero 随之翻转（实测会因此跳集），只能当回退。
+        self.started_episode_label = action.get("label")
+
+        page_only = provider.identify_selection is not None
+        try:
+            started = self._wait_for_advance(page, page_only=page_only)
             if start_mode == "from_start":
-                with self.automation_log_to_stderr():
-                    seek_result = provider.seek_to_start(page, started)
-                settle = self._settle_after_seek(page, seek_result)
+                # 暂停在 seek 之前：播放态拖动位置会接着走，落点读数只能靠容差吸收漂移
+                seek_result, pause_state = self._seek_to_start(page, started)
+                # 落点时间窗从机制返回（= 松开进度条 / 点完按钮）那一刻算起
+                settle = self._settle_after_seek(page, seek_result,
+                                                 seeked_at=time.monotonic(),
+                                                 pause_state=pause_state)
                 self.last_position = settle["after_seek_position"]
                 self.last_advance_at = time.monotonic()
                 self.stall_samples = 0
+                # best_position 只抬不降（见 PlaybackRecord）；seek 回开头后必须显式
+                # 压下去，否则门控站点会拿旧高位当门槛假报停滞
+                self.record.best_position = settle["after_seek_position"]
                 expected_duration = provider.duration_of(provider.feature_state(started) or {})
                 # Disney+ 是 MSE 流，duration 永远为 None；拿不到时长就不拿它当门槛
                 # （否则 matches_duration 恒为假，seek 完成后又报 playback_did_not_advance）
                 minimum_duration = expected_duration * 0.5 if expected_duration else None
-                started = self._wait_for_advance(page, minimum_duration=minimum_duration)
+                started = self._wait_for_advance(page, minimum_duration=minimum_duration,
+                                                 page_only=page_only)
                 action = {**action, "start_mode": start_mode,
-                          "seek_to_start": {"mechanism": seek_result.get("mechanism"),
+                          "seek_to_start": {"mechanism": settle["mechanism"],
+                                            "seek_mechanism_failed": settle["seek_mechanism_failed"],
+                                            **({"seek_result": settle["seek_result"]}
+                                               if "seek_result" in settle else {}),
+                                            **({"mechanism_detail": settle["mechanism_detail"]}
+                                               if "mechanism_detail" in settle else {}),
+                                            "landed_at_start": settle["landed_at_start"],
+                                            "after_seek_position": settle["after_seek_position"],
                                             "paused_before_wait": settle["paused_before_wait"],
                                             "controls_hidden": settle["controls_hidden"],
                                             "controls_fade_seconds": settle["controls_fade_seconds"],
                                             "pause_mechanism": settle["pause_mechanism"],
                                             "resumed": settle["resumed"],
                                             "resume_mechanism": settle["resume_mechanism"],
-                                            "resume_fallback_reason": settle["resume_fallback_reason"]}}
+                                            "resume_fallback_reason": settle["resume_fallback_reason"],
+                                            "resumed_controls_hidden": settle["resumed_controls_hidden"],
+                                            "resumed_controls_fade_seconds": settle["resumed_controls_fade_seconds"]}}
             else:
                 action = {**action, "start_mode": start_mode}
             if fullscreen:
                 fullscreen_result = self._ensure_fullscreen(page)
                 if not fullscreen_result.get("already"):
                     # 真按了一次 F11 才重新确认推进；已在全屏时零动作也零等待
-                    started = self._wait_for_advance(page, attempts=3)
+                    started = self._wait_for_advance(page, attempts=3, page_only=page_only)
                 action = {**action, "fullscreen": fullscreen_result}
+            if selection is not None:
+                # 进监控前的最后一道门：重新播的必须还是启动前识别的那一集
+                selection_check = self._verify_selection(page, started, selection,
+                                                         selection_evidence)
+                # 与 selection_identified 成对：识别值 vs 落地值可对照（debug 开关控制）
+                self.debug("selection_verified", selection=selection_check)
+            else:
+                selection_check = None
         except OperationCancelled:
             self.state = WorkerState.BROWSER_OPEN
             raise CommandError("start_cancelled", "Playback start was cancelled by stop_monitor.") from None
@@ -940,65 +1729,154 @@ class PlaybackWorker:
         self.detail_url = selected_detail_url
         self.target_url = started.get("url")
         self.last_position = provider.time_of(started)
+        self.started_episode_label = action.get("label")
+        self.started_episode_entry_url = self._selection_anchor(selection)
+        self.paused_head_samples = 0
+        self.end_candidate = None
+        self.end_candidate_exhausted = False
+        self.last_duration = provider.duration_of(feature)
+        # 内容身份基线：站点自己切集时它会变（无缝连播），片尾判据靠它（见 monitor_tick）
+        self.content_id = provider.content_identity(started) if provider.content_identity else None
+        # 起播基线坐标（aws 用 selection 零页面开销，其余零动作读页面；失败 None 不阻断启动）
+        self.record.vod = self._baseline_vod(page, selection)
         self.last_advance_at = time.monotonic()
         self.stall_samples = 0
         self.last_observed_status = "playing"
+        if self._handles_episode_flow():
+            self._episode_state().note_started()
         self.recovery_history = [{"at": utc_now(), "result": "started", **action}]
         self.network_failures = []
+        # 监控期间抑制控件浮层（仅 netflix 提供能力；from_start 的 settle 里已提前开过，
+        # 这里幂等再保证一次，覆盖 resume 模式）。
+        overlay = self._set_overlay_hidden(page, True)
         self.monitoring = True
         if saved_target is not None:
             self.recovery_store.mark_recovery_succeeded(
-                provider=provider.id, viewing_profile=viewing_profile(context)
+                provider=provider.id, viewing_profile=self._viewing_profile(context)
             )
         self.state = WorkerState.MONITORING
         self.next_sample_at = time.monotonic() + interval
         self.debug("monitor_started", detail_url=self.detail_url, target_url=self.target_url,
-                   start_mode=start_mode, sample_interval_seconds=interval, snapshot=started)
+                   start_mode=start_mode, sample_interval_seconds=interval,
+                   selection=selection_check, snapshot=started)
+        if overlay is not None:
+            self.debug("overlay_suppressed", provider=provider.id,
+                       ok=bool(overlay.get("ok")), reason=overlay.get("reason"))
         metadata = {
             "provider": provider.id,
             "detail_url": self.target_url,
             "title": started.get("title"),
             "feature_player": feature,
-            "viewing_profile": viewing_profile(context),
+            "vod": self.record.vod.to_payload() if self.record.vod is not None else None,
+            "viewing_profile": self._viewing_profile(context),
             "widevine": widevine_report(page),
             "play_action": action,
+            "selection": selection_check,
             "start_mode": start_mode,
         }
         self.event("monitor_started", metadata=metadata)
         return {**self._browser_data(), "metadata": metadata}
 
-    def _settle_after_seek(self, page: Page, seek_result: dict[str, Any]) -> dict[str, Any]:
-        """回到开头后的收敛序列：暂停 → 读落点 → 等进度栏消退 → 恢复播放。
+    def _seek_to_start(self, page: Page, snapshot: dict[str, Any] | None = None,
+                       ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """先暂停、再让 provider 把正片挪回开头；返回（机制结果，预暂停状态）。
+
+        顺序依据（实测）：播放态拖动时位置按 1.00x 继续走（``pv_seek.drag_to_start``
+        按住期间只采样不提交，位置只在松手时改变），所以旧序列只能在 seek 之后暂停、
+        固定等 5 秒再读落点，还得用 ``SEEK_LANDING_TOLERANCE_SECONDS + elapsed``
+        容差吸收那段漂移（Prime 实测过 2.62 秒的假失败）。先暂停则位置冻结，落点即时可读。
+
+        暂停失败**不**阻断：机制自己可能起播（HBO 的 ``restart_button`` 点一下就开始播、
+        Netflix 机制内主动恢复播放以确认 seek 已应用），那种情况由 ``_settle_after_seek``
+        按 ``paused`` 复查后补暂停。
+        """
+        if snapshot is None:
+            snapshot = self.provider.read_state(page)
+        pause_state = self._set_playback_state(page, False)
+        with self.automation_log_to_stderr():
+            result = self.provider.seek_to_start(page, snapshot)
+        return result, pause_state
+
+    def _settle_after_seek(self, page: Page, seek_result: dict[str, Any], *,
+                           seeked_at: float | None = None,
+                           pause_state: dict[str, Any] | None = None) -> dict[str, Any]:
+        """回到开头后的收敛序列：读落点 → 等进度栏消退 → 恢复播放 → 再等一次消退。
+
+        暂停由调用方（``_seek_to_start``）在 **seek 之前**做，这里的 ``pause_state`` 就是那一次
+        的记录；不传时才现钉一次暂停（直接调用本方法的路径）。
 
         顺序不可换：暂停态位置冻结，落点读数才等于真实落点；而指针不动时站点才会自动
         收起进度栏（任何真实位移都会把隐藏计时重置）。
 
         暂停与恢复都先试站点自己的媒体接口（零输入事件）：走原生按键的话，这里的
         「等消退」必然被下一次唤出抹掉（实测过）。
+
+        ``seeked_at`` 是**机制返回（松开进度条）**的时刻，落点的时间窗从它算起。旧实现
+        在 settle **之后**才取时刻，于是 ``elapsed_since_seek`` 恒为 0.01 秒、门槛
+        恒为 2 秒——注释声称的「把已经播了多久算进去」根本没生效（Prime 实测落点 2.62 秒
+        因此被误判成「没回到开头」）。
         """
-        pause_state = self._set_playback_state(page, False)
+        seeked_at = time.monotonic() if seeked_at is None else seeked_at
+        if pause_state is None:
+            pause_state = self._set_playback_state(page, False)
         paused_before_wait = pause_state["ok"]
         page.wait_for_timeout(SEEK_SETTLE_MS)
-        seeked_at = time.monotonic()
         after_seek = self.provider.read_state(page)
         after_seek_position = self.provider.time_of(after_seek)
-        # 落点阀值必须把「已经播了多久」算进去：固定 5 秒后再要求 <= 2.0 秒，
-        # 只在 seek 之后就停住的站点成立。Disney+ 实测 seek 在 0.2 秒内生效且
-        # 立刻继续播，5 秒后读到 5.26 秒 → 被误判为「没回到开头」（机制明明报了 ok）；
-        # ensure_paused 未生效时（读不到正片/按键落空）播放仍在推进，同样要算进去。
+        paused = paused_of_state(self.provider, after_seek)
+        pause_attempts = 0
+        # 暂停态是落点判据的前提：站点在 settle 期间把播放恢复时，位置会一直走，
+        # 拿这种读数下结论会把「已回到开头」判成失败，也会把真没回到开头读成 0 秒。
+        while paused is False and pause_attempts < SEEK_PAUSE_CONFIRM_ATTEMPTS:
+            pause_attempts += 1
+            self.log(f"feature player was playing {SEEK_SETTLE_MS / 1000:.1f}s after the seek; "
+                     f"re-pausing (attempt {pause_attempts}/{SEEK_PAUSE_CONFIRM_ATTEMPTS})")
+            pause_state = self._set_playback_state(page, False)
+            page.wait_for_timeout(SEEK_PAUSE_CONFIRM_POLL_MS)
+            after_seek = self.provider.read_state(page)
+            after_seek_position = self.provider.time_of(after_seek)
+            paused = paused_of_state(self.provider, after_seek)
         elapsed_since_seek = time.monotonic() - seeked_at
         landed_at_start = not self.provider.snapshot_unreadable(after_seek) \
+            and paused is True \
             and after_seek_position is not None \
-            and after_seek_position <= AT_START_SECONDS + elapsed_since_seek
-        if not seek_result.get("ok") or not landed_at_start:
+            and after_seek_position <= SEEK_LANDING_TOLERANCE_SECONDS + elapsed_since_seek
+        evidence = {"seek_result": seek_result, "after_seek": after_seek,
+                    "after_seek_position": after_seek_position, "paused": paused,
+                    "pause_attempts": pause_attempts, "pause_state": pause_state,
+                    "landed_at_start": landed_at_start,
+                    "elapsed_since_seek": round(elapsed_since_seek, 2)}
+        # 机制失败（拖不到轨道 / 按钮不在）只说明「这次动作没做成」，不说明「没回到开头」。
+        # 实测 2026-11-14 两次 422：`?autoplay=1` 重播后暂停态位置 4.88 / 5.02 秒，
+        # 控件条整条没渲染 → `find_scrubber` 报 scrubber_not_found → 旧判据把「已经
+        # 在开头」升级成 `start_from_beginning_failed`。落点达标就放行；`seek_result`
+        # 原样留在证据里（不改写 `ok`），否则以后分不清「真拖成了」与「容差放行」。
+        mechanism_failed = not seek_result.get("ok")
+        already_at_start = mechanism_failed and landed_at_start is True
+        if mechanism_failed and landed_at_start is not True:
             raise CommandError(
                 "start_from_beginning_failed",
                 "The feature player did not reach the beginning after starting playback.",
-                {"seek_result": seek_result, "after_seek": after_seek,
-                 "after_seek_position": after_seek_position,
-                 "landed_at_start": landed_at_start,
-                 "elapsed_since_seek": round(elapsed_since_seek, 2)},
+                evidence,
             )
+        if not landed_at_start and paused is not True:
+            # 只有暂停没成立才走这条：此时位置在继续走，读数不能当落点。
+            # 与「真的没回到开头」分开报，否则现场只是一次读取时序问题却看起来像确定失败。
+            raise CommandError(
+                "seek_pause_failed",
+                "The feature player did not stay paused after seeking, "
+                "so the landing position could not be verified.",
+                evidence,
+            )
+        if not landed_at_start:
+            raise CommandError(
+                "start_from_beginning_failed",
+                "The feature player did not reach the beginning after starting playback.",
+                evidence,
+            )
+        # 控件浮层视觉抑制（仅 netflix）：从现在起监控期间浮层透明，录制画面永不出现条子；
+        # 撤除时机在监控结束（stop/_escalate/片尾收口），探针与原生输入不受影响。
+        self._set_overlay_hidden(page, True)
         # 等进度栏自然消退：纯 DOM 轮询（零鼠标输入）。超时只警告——控件没消退
         # 不该把「已回到开头」变成失败，本轮已经用暂停态的落点读过判据了。
         # 耗时写进元数据：它既是「消退了多久」的证据，也是校准预算的唯一依据。
@@ -1009,14 +1887,39 @@ class PlaybackWorker:
             self.log(f"playback controls did not fade within "
                      f"{CONTROLS_FADE_TIMEOUT_SECONDS}s; resuming playback anyway")
         resume_state = self._set_playback_state(page, True)
+        # 恢复本身就是最后一次状态变更：Netflix 实测「暂停→播放」的转换必然唤出进度条
+        # （~2.2s 后自消，与输入方式无关，tools/probe_netflix_silent_resume.py 矩阵 m1-m12），
+        # 所以恢复之后必须再等一次消退；其他站不唤出时这次等待瞬时返回（首拍即不可见）。
+        resumed_fade_started_at = time.monotonic()
+        resumed_controls_hidden = self.provider.wait_controls_hidden(page)
+        resumed_controls_fade_seconds = round(time.monotonic() - resumed_fade_started_at, 2)
+        if not resumed_controls_hidden:
+            self.log("playback controls did not fade after resuming within "
+                     f"{CONTROLS_FADE_TIMEOUT_SECONDS}s; continuing anyway")
         return {"after_seek": after_seek, "after_seek_position": after_seek_position,
+                # 机制名：没拖成但落点达标时由调用方按 already_at_start 记账
+                "mechanism": "already_at_start" if already_at_start
+                else seek_result.get("mechanism"),
+                # 机制细节：首选路径（player_api）为何降级、降级到哪一步，
+                # 不留在证据里以后就分不清「播放器接口没法用」与「调度没走到那条路」。
+                **{"mechanism_detail": {key: seek_result[key] for key in
+                                       ("player_seek", "fallback_reason", "player_seek_skipped")
+                                       if key in seek_result}},
+                "seek_mechanism_failed": mechanism_failed,
+                "landed_at_start": landed_at_start,
+                # 只在降级时带原值：正常路径不把候选列表灌进事件元数据
+                **({"seek_result": seek_result} if already_at_start else {}),
                 "paused_before_wait": paused_before_wait,
+                "pause_attempts": pause_attempts, "paused": paused,
+                "elapsed_since_seek": round(elapsed_since_seek, 2),
                 "pause_mechanism": pause_state["mechanism"],
                 "controls_hidden": controls_hidden,
                 "controls_fade_seconds": controls_fade_seconds,
                 "resumed": resume_state["ok"],
                 "resume_mechanism": resume_state["mechanism"],
-                "resume_fallback_reason": resume_state.get("quiet_reason")}
+                "resume_fallback_reason": resume_state.get("quiet_reason"),
+                "resumed_controls_hidden": resumed_controls_hidden,
+                "resumed_controls_fade_seconds": resumed_controls_fade_seconds}
 
     def _set_playback_state(self, page: Page, want_playing: bool) -> dict[str, Any]:
         """切换播放/暂停：先试站点自己的媒体接口（零输入事件），失败才退回原生按键。
@@ -1036,13 +1939,88 @@ class PlaybackWorker:
         return {"ok": ok, "mechanism": "native_key", "quiet_reason": quiet.get("reason"),
                 "quiet": quiet}
 
+    def _set_overlay_hidden(self, page: Page | None, hidden: bool) -> dict[str, Any] | None:
+        """控件浮层视觉抑制（仅 provider 提供该能力时生效，其他站零动作）。
+
+        失败只打日志：抑制是视觉增强不是判据，探针与原生输入在注入期间均不受影响
+        （实机验证见 ``providers._netflix_set_overlay_hidden`` 的常量注释）。
+        """
+        set_hidden = getattr(self.provider, "set_overlay_hidden", None)
+        if set_hidden is None or page is None or page.is_closed():
+            return None
+        try:
+            result = set_hidden(page, hidden)
+        except Exception as exc:  # noqa: BLE001 - 中断/收口路径上不得因视觉增强再抛错
+            self.log(f"overlay suppression toggle raised: {exc.__class__.__name__}")
+            return {"ok": False, "hidden": hidden, "reason": exc.__class__.__name__}
+        if not result.get("ok"):
+            self.log(f"overlay suppression toggle failed: {result.get('reason')}")
+        return result
+
     def _ensure_fullscreen(self, page: Page) -> dict[str, Any]:
         """确保浏览器级全屏并把结果记进会话状态；失败转 fullscreen_failed 交调用方。"""
         result = ensure_browser_fullscreen(page)
         if not result["entered"]:
             raise CommandError("fullscreen_failed", "Could not enter browser F11 fullscreen.", result)
-        self.fullscreen = result
         self.fullscreen_restore_attempts = 0
+        player_result = self._player_fullscreen(page, self.provider, True)
+        if player_result is not None:
+            result = {**result, "player_fullscreen": player_result}
+        self.fullscreen = result
+        return result
+
+    def _wait_player_shell(self, page: Page, provider: Provider) -> bool:
+        """等播放器壳渲染完成（只读，不需要用户手势），最多 ``PLAYER_SHELL_WAIT_MS``。
+
+        为什么放在 F11 之前：F11 是真实输入，用户手势只活约 5 秒；把「等页面出现
+        播放器」的时间移到按键之前，元素接口才稳定地落在窗口内（不用退到会移动
+        鼠标的真实点击）。非目标页（首页/目录页）或没有该能力的 provider 直接返回。
+        """
+        probe = getattr(provider, "player_shell_ready", None)
+        if probe is None or page is None or page.is_closed():
+            return False
+        try:
+            if not provider.is_target_url(page.url):
+                return False
+        except PlaywrightError:
+            return False
+        deadline = time.monotonic() + PLAYER_SHELL_WAIT_MS / 1000.0
+        polls = 0
+        while time.monotonic() < deadline:
+            polls += 1
+            if probe(page):
+                self.debug("player_shell_ready", found=True, polls=polls, url=safe_url(page.url))
+                return True
+            page.wait_for_timeout(PLAYER_SHELL_POLL_MS)
+        self.debug("player_shell_ready", found=False, polls=polls, url=safe_url(page.url))
+        return False
+
+    def _player_fullscreen(self, page: Page | None, provider: Provider, want: bool,
+                           wait_ms: int = 0) -> dict[str, Any] | None:
+        """F11 之上的**播放器层**全屏（仅提供该能力的 provider，其他站零动作）。
+
+        为什么要有这一层：F11 只隐藏浏览器 UI，``document.fullscreenElement`` 仍是 null；
+        netflix 还要进一层播放器 DOM 全屏。首选元素接口（不碰鼠标），被拒才真实点击。
+
+        ``wait_ms`` 只给**开窗阶段**用：真实 F11 刚给过 transient activation（约 5 秒），
+        元素接口必须在这段窗口内调出去，播放器还没渲染就轮询等一下——错过窗口就只能
+        走鼠标兜底（实测：静置后再进就报 ``not granted``）。
+
+        失败**不抛**：F11 已经把画面铺满，这层是叠加；失败就发
+        ``player_fullscreen_failed`` 并把原结果带进元数据，绝不静默降级。
+        """
+        apply = getattr(provider, "player_fullscreen", None)
+        if apply is None or page is None or page.is_closed():
+            return None
+        try:
+            result = apply(page, want, wait_ms=wait_ms)
+        except Exception as exc:  # noqa: BLE001 - 叠加动作不得把会话打断
+            result = {"ok": False, "wanted": want, "reason": exc.__class__.__name__}
+        if result.get("ok") or result.get("skipped"):
+            self.debug("player_fullscreen", provider=provider.id, wanted=want,
+                       result=result)
+        else:
+            self.event("player_fullscreen_failed", wanted=want, result=result)
         return result
 
     def _maintain_fullscreen(self, page: Page) -> None:
@@ -1121,7 +2099,7 @@ class PlaybackWorker:
         feature = self.provider.feature_state(snapshot)
         self.recovery_store.record_monitor({
             "session_id": self.session_id, "provider": self.provider.id,
-            "viewing_profile": viewing_profile(self.context) if self.context else None,
+            "viewing_profile": self._viewing_profile(),
             "detail_url": self.detail_url, "playback_url": safe_url(self.page.url) if self.page else None,
             "started_at": self.recovery_history[0]["at"] if self.recovery_history else None,
             "last_observation": {
@@ -1162,6 +2140,8 @@ class PlaybackWorker:
         self.monitoring = False
         self.next_sample_at = None
         self.state = WorkerState.INTERRUPTED_WAITING
+        # 监控结束：恢复控件浮层可见（浏览器保持打开，后续人工/恢复阶段需要它）
+        self._set_overlay_hidden(self.page, False)
         feature = self.provider.feature_state(snapshot)
         agent_managed = getattr(self, "recovery_owner", "host") == "agent"
         retry_policy = ({"owner": "agent", "mode": "bounded", "max_attempts": 3}
@@ -1169,7 +2149,7 @@ class PlaybackWorker:
         interruption = {
             "incident_id": str(uuid4()), "session_id": self.session_id, "agent_managed": agent_managed,
             "at": recovery_utc_now(), "provider": self.provider.id,
-            "viewing_profile": viewing_profile(self.context) if self.context else None,
+            "viewing_profile": self._viewing_profile(),
             "detail_url": self.detail_url, "playback_url": safe_url(self.page.url) if self.page else None,
             "position_seconds": self.provider.time_of(snapshot), "classification": classification,
             "recovery_status": "pending", "retry_policy": retry_policy,
@@ -1185,6 +2165,8 @@ class PlaybackWorker:
         }
         self.recovery_store.record_interruption(interruption)
         self.debug("playback_interrupted", classification=classification, interruption=interruption)
+        self.record_fault("playback_interrupted", classification=classification,
+                          interruption=interruption)
         self.event(
             "playback_interrupted", classification=classification,
             incident_id=interruption["incident_id"], provider=self.provider.id,
@@ -1212,6 +2194,49 @@ class PlaybackWorker:
             stall_samples=self.stall_samples,
         )
 
+    def _safe_monitor_tick(self) -> None:
+        """监控拍的异常边界：拍内任何未捕获异常都不得打死核心线程。
+
+        实测（2026-11-12，Netflix 片尾切集）：``_advance_episode`` 抛出的异常既不是
+        ``CommandError`` 也不是 ``PlaywrightError``，一路冲出 ``monitor_tick`` 与 ``run()``
+        的 while 循环，核心线程结束而 HTTP 线程还活着 —— 之后每条命令都回
+        ``worker_not_ready``，宿主侧表现为「exe 直接关闭」，日志里只剩一条
+        ``command_timeout_stack`` 的 ``<no frame>``（traceback 只写了 stderr，宿主不落盘）。
+        """
+        try:
+            self.monitor_tick()
+        except Exception as exc:  # noqa: BLE001 - tick 边界：可以降级，不能死线程
+            trace = traceback.format_exc()
+            self.log(trace)
+            self.debug("monitor_tick_error", force=True, error=exc.__class__.__name__,
+                       traceback=trace.splitlines()[-20:])
+            self._abort_after_tick_error(exc, trace)
+        finally:
+            self._publish_browser_state()
+
+    def _abort_after_tick_error(self, exc: BaseException, trace: str) -> None:
+        """拍内异常后的收口：优先走标准中断事件（宿主已有 stop/start 重试链路）。
+
+        ``_escalate`` 自己也要读播放器与观看档案，若它同样失败，就退到最小动作：
+        停监控 + 发一条 ``worker_error``，绝不让异常再冒出去。事件只带异常类名，
+        不把可能含带签名 URL 的异常文案推给宿主（完整 traceback 在本地调试日志）。
+        """
+        self.monitoring = False
+        self.next_sample_at = None
+        # 收口路径恢复控件可见；helper 自带异常吞并（视觉增强不得破坏收口）
+        self._set_overlay_hidden(self.page, False)
+        try:
+            self._escalate("worker_error", None)
+            return
+        except Exception as escalate_exc:  # noqa: BLE001 - 收口本身失败时只能降级
+            self.log(traceback.format_exc())
+            self.debug("monitor_tick_error_escalate_failed", force=True,
+                       error=escalate_exc.__class__.__name__)
+        self.state = WorkerState.BROWSER_OPEN
+        self.event("worker_error", stage="monitor_tick",
+                   error={"code": exc.__class__.__name__},
+                   traceback=trace.splitlines()[-20:])
+
     def monitor_tick(self) -> None:
         """监控采样的单次 tick：检查页面存活/导航、网络失败、播放器错误、
         暂停、播完，以及停滞判定（时间窗 + 连续样本双条件）。
@@ -1235,98 +2260,79 @@ class PlaybackWorker:
 
         snapshot = provider.read_state(page)
         content_error: str | None = None
+        # 停滞复核要跟本拍的位置比，只有「播放」分支会读位置；初始化必须在快照可读
+        # 判定**之前**——读不到那一支不经过下面的 else，尾部仍会读它（否则
+        # page_navigating 第三拍抛 UnboundLocalError，被兜底成 worker_error）。
+        position: float | None = None
         if self._has_media_network_failure():
             self._emit_observation("playback_heartbeat", snapshot, "network_http_error")
             self._escalate("network_http_error", snapshot)
             return
-        if provider.snapshot_unreadable(snapshot):
-            self.stall_samples += 1
-            self._emit_observation("playback_heartbeat", None, "page_navigating")
-        else:
-            feature = provider.feature_state(snapshot)
-            content_error = provider.content_error(snapshot)
-            if content_error and self._content_error_blocks_playback(snapshot, feature):
+        derivation, snapshot, obs = self._derive_transition(page, snapshot)
+        verdict = derivation.verdict
+        if verdict == VERDICT_PAGE_LEFT_DOMAIN:
+            # 推导层兑底（宿主级检查在读取快照前已拦过；挂起轮询期间域名再变走这条）
+            self._escalate("page_navigated", {"url": page.url, "target_url": self.target_url})
+            return
+        axis = (derivation.evidence.get("content_change") or {}).get("axis")
+        # 内容转移（身份轴）与挂起收口：与旧 identity 分支同位——先于文案/媒体错误门
+        if (verdict == VERDICT_TRANSITION_PENDING
+                or (verdict in _CONTENT_TRANSITION_VERDICTS and axis == "identity")):
+            self._dispatch_content_transition(page, snapshot, derivation, obs)
+            return
+        feature = provider.feature_state(snapshot)
+        # 候选期间正片又可见了 ⇒ 不是片尾（用户暂停/拖动/站点重载），回到正常监控。
+        if (self.end_candidate is not None and feature is not None
+                and feature.get("size") != "0x0"):
+            self._end_candidate_finish(
+                "ending_candidate_recovered",
+                {"size": feature.get("size"),
+                 "paused": feature.get("paused"),
+                 "position_seconds": provider.time_of(snapshot)})
+            self.end_candidate_exhausted = False
+        content_error = provider.content_error(snapshot)
+        if content_error and self._content_error_blocks_playback(snapshot, feature):
+            confirm = self._content_error_confirmed(page, snapshot, feature)
+            if not confirm["blocks"]:
+                # 复读发现播放侧已恢复（换流/缓冲结束/只是暂停）：只当提示上报
+                self.debug("content_error_softened", message=content_error,
+                           attempts=confirm["attempts"])
+                self._record_content_notice(snapshot, content_error)
+            else:
+                self.debug("content_error_confirmed", message=content_error,
+                           reason=confirm["reason"], attempts=confirm["attempts"])
                 self._emit_observation("playback_heartbeat", snapshot, "player_message")
                 self._escalate("content_or_player_error", snapshot)
                 return
-            if provider.player_error(snapshot):
-                self._emit_observation("playback_heartbeat", snapshot, "media_error")
-                self._escalate("media_error", snapshot)
-                return
-            if feature is None:
-                self.stall_samples += 1
-                self._emit_observation("playback_heartbeat", snapshot, "feature_player_missing")
-            elif feature.get("ended") is True:
-                self.monitoring = False
-                self.next_sample_at = None
-                self.state = WorkerState.ENDED
-                self._emit_observation("playback_ended", snapshot, "ended")
-                return
-            elif feature.get("size") == "0x0":
-                # 用户主动暂停时正片仍是可见的；0x0 表示正片 DOM 已被 Prime 收起，
-                # 页面只剩 hero 预告，不能将这种播放器消失伪装成正常暂停。
-                self.stall_samples += 1
-                self._emit_observation("playback_heartbeat", snapshot, "feature_player_missing")
-            elif feature.get("paused"):
-                # 暂停是合法状态，不能当停滞：否则用户暂停超过 stall_window 就会误发
-                # playback_interrupted（Chrome 上 paused 是可靠的，实测干净地在 true/false 间切）。
-                self.stall_samples = 0
-                self.last_advance_at = time.monotonic()
-                self._emit_observation("playback_heartbeat", snapshot, "paused")
-                if self.last_observed_status != "paused":
-                    self.event("playback_paused", snapshot=snapshot)
-                self.last_observed_status = "paused"
+        if provider.player_error(snapshot):
+            self._emit_observation("playback_heartbeat", snapshot, "media_error")
+            self._escalate("media_error", snapshot)
+            return
+        # 转移（时长轴：aws 的 URL 不随集变，换内容靠时长漂移发现，旧 _content_swap 语义）
+        if verdict in _CONTENT_TRANSITION_VERDICTS:
+            self._dispatch_content_transition(page, snapshot, derivation, obs)
+            return
+        if verdict == VERDICT_EPISODE_COMPLETE:
+            # 现行语义：paused/0x0 外观下「位置到尾」不判完、等显式 ended
+            # （test_paused_near_end_without_ended_keeps_monitoring 钉死）——
+            # 剥掉位置/时长重判，落回 same_paused / player_invisible。
+            if ("position_at_duration" in derivation.evidence
+                    and not derivation.evidence.get("ended")
+                    and feature is not None
+                    and (feature.get("paused") or feature.get("size") == "0x0")):
+                derivation = derive(self.record, replace(obs, position=None, duration=None),
+                                    self._transition_caps())
+                verdict = derivation.verdict
             else:
-                position = provider.time_of(snapshot)
-                duration = provider.duration_of(feature)
-                now = time.monotonic()
-                if (
-                    position is not None
-                    and duration is not None
-                    and duration > 0
-                    and position >= duration - 1
-                ):
-                    self.monitoring = False
-                    self.next_sample_at = None
-                    self.state = WorkerState.ENDED
-                    self._emit_observation("playback_ended", snapshot, "ended")
-                    return
-                if provider.monotonic_position:
-                    advanced = position is not None and (
-                        self.last_position is None
-                        or position > self.last_position + 0.1
-                    )
-                else:
-                    # 内容时间门控刷新且会小幅倒退，所以要求比见过的最好位置多走一段
-                    advanced = position is not None and (
-                        self.last_position is None
-                        or position >= self.last_position + provider.progress_min_seconds
-                    )
-                # 读数空档内绝不累计停滞：Disney+ 实测有空档 12s，而 STALL_SAMPLE_LIMIT
-                # 在 2s 间隔下只容忍 6s，不靠窗口兜住就会把“读数没刷新”当成停播。
-                within_window = self.last_advance_at is None or (
-                    now - self.last_advance_at < provider.stall_window_seconds
-                )
-                if advanced and position is not None:
-                    self.last_position = position
-                    self.last_advance_at = now
-                    self.stall_samples = 0
-                    self.last_observed_status = "playing"
-                    self._emit_observation("playback_heartbeat", snapshot, "playing")
-                elif position is not None and (
-                    self.last_position is None or position > self.last_position
-                ):
-                    # 在走但不够一个判定步长：更新记录值，仍算在播
-                    self.last_position = position
-                    self.last_observed_status = "playing"
-                    self._emit_observation("playback_heartbeat", snapshot, "playing")
-                elif within_window:
-                    self.last_observed_status = "playing"
-                    self._emit_observation("playback_heartbeat", snapshot, "playing")
-                else:
-                    self.stall_samples += 1
-                    self.last_observed_status = "stalled"
-                    self._emit_observation("playback_heartbeat", snapshot, "not_advancing")
+                self.record = derivation.record
+                self._finish_episode(snapshot)
+                return
+
+        if self._dispatch_steady_state(provider, page, snapshot, derivation, obs):
+            return
+        if verdict in (VERDICT_SAME_PLAYING, VERDICT_SEEK_BACK, VERDICT_STALLED_WINDOW):
+            # 停滞复核只跟「读得到位置且在推进判定里」的拍比（现行语义：缺位态无位置可比）
+            position = obs.position
 
         # 时间窗（而非采样次数）：provider 的位置读数刷新粒度不同，Disney+ 实测有空档 12s
         stalled_for = None
@@ -1337,13 +2343,198 @@ class PlaybackWorker:
             and stalled_for is not None
             and stalled_for >= provider.stall_window_seconds
         ):
-            self._escalate("playback_stalled", snapshot)
+            # 只对「读得到位置但没推进」这一条做复核：播放器消失/页面跳转那些分支
+            # 本来就没有位置可比，行为保持原样。
+            fresh = snapshot
+            if position is not None:
+                page.wait_for_timeout(STALL_CONFIRM_WAIT_MS)
+                fresh = provider.read_state(page)
+                fresh_feature = provider.feature_state(fresh)
+                fresh_t = provider.time_of(fresh)
+                if (fresh_feature is not None and not fresh_feature.get("paused")
+                        and fresh_t is not None
+                        and fresh_t > position + STALL_CONFIRM_PROGRESS_SECONDS):
+                    self.last_position = fresh_t
+                    self.last_advance_at = time.monotonic()
+                    self.stall_samples = 0
+                    self.last_observed_status = "playing"
+                    self._emit_observation("playback_heartbeat", fresh, "playing")
+                    self.next_sample_at = time.monotonic() + self.sample_interval_seconds
+                    return
+            self._escalate("playback_stalled", fresh)
             return
         if self.fullscreen_requested:
             self._maintain_fullscreen(page)
         if content_error:
             self._record_content_notice(snapshot, content_error)
         self.next_sample_at = time.monotonic() + self.sample_interval_seconds
+
+    def _transition_caps(self) -> TransitionCaps:
+        """从 Provider 装配推导参数（会话内不变；每拍新建，避免缓存失配）。"""
+        provider = self.provider
+        return TransitionCaps(
+            has_identity=provider.content_identity is not None,
+            monotonic_position=provider.monotonic_position,
+            head_start_takeover=provider.head_start_takeover,
+            progress_min_seconds=provider.progress_min_seconds,
+            stall_window_seconds=provider.stall_window_seconds,
+        )
+
+    def _project_observation(self, page: Page,
+                             snapshot: dict[str, Any] | None) -> TickObservation:
+        """快照 → 归一化观察；vod_now 由挂起确认循环按需补，快判恒 None。"""
+        provider = self.provider
+        feature = provider.feature_state(snapshot)
+        identity_of = provider.content_identity
+        return TickObservation(
+            host_ok=host_belongs_to(provider, page.url),
+            readable=not provider.snapshot_unreadable(snapshot),
+            identity=identity_of(snapshot) if identity_of is not None else None,
+            position=provider.time_of(snapshot),
+            duration=provider.duration_of(feature) if feature is not None else None,
+            paused=feature.get("paused") if feature is not None else None,
+            ended=feature.get("ended") if feature is not None else None,
+            size=feature.get("size") if feature is not None else None,
+            feature_present=feature is not None,
+            vod_now=None,
+            now=time.monotonic(),
+        )
+
+    def _read_vod(self, page: Page) -> VodInfo | None:
+        """读当前 VOD 坐标；读取器缺失/抛错（含假页面的非 Playwright 异常）一律
+        None——坐标是证据增强不是门槛，失败绝不阻断监控。"""
+        reader = self.provider.vod_reader
+        if reader is None:
+            return None
+        try:
+            return reader(page)
+        except Exception:  # noqa: BLE001 — 假页面抛 AttributeError、上下文销毁抛
+            # PlaywrightError：统一按「读不到」处理，语义见 docstring
+            return None
+
+    def _baseline_vod(self, page: Page, selection: dict[str, Any] | None) -> VodInfo | None:
+        """起播基线坐标：aws 用 selection（零页面开销），其余站点零动作读页面。"""
+        if self.provider.id == PROVIDER_AWS:
+            try:
+                return vod_from_selection(selection)
+            except Exception:  # noqa: BLE001 — 同 _read_vod：失败不阻断启动
+                return None
+        return self._read_vod(page)
+
+    def _derive_transition(self, page: Page,
+                           snapshot: dict[str, Any] | None,
+    ) -> tuple[Derivation, dict[str, Any] | None, TickObservation]:
+        """快判 + 挂起确认：transition_pending 时有界轮询重读（含坐标），返回
+        (derivation, 最新 snapshot, 最新 obs)。轮询让位于 cancel_requested。"""
+        provider = self.provider
+        caps = self._transition_caps()
+        obs = self._project_observation(page, snapshot)
+        derivation = derive(self.record, obs, caps)
+        # 坐标证据优先于位置启发式：换内容判定落定时若双方坐标可读，补 vod_now
+        # 重判一次（换剧/跳集即使新内容在片头也必须中断；同剧邻接即使远离片尾
+        # 也判切集——位置窗口只是坐标读不到时的回退）。
+        if (derivation.verdict in (VERDICT_EPISODE_REPLACED_HEAD,
+                                   VERDICT_CONTENT_REPLACED_MID)
+                and provider.vod_reader is not None
+                and self.record.vod is not None
+                and self.record.vod.coordinates_known()):
+            vod = self._read_vod(page)
+            if vod is not None and vod.coordinates_known():
+                derivation = derive(self.record, replace(obs, vod_now=vod), caps)
+        attempts = 0
+        while (derivation.verdict == VERDICT_TRANSITION_PENDING
+               and attempts < TRANSITION_PENDING_MAX_ATTEMPTS):
+            cancel = getattr(self, "cancel_requested", None)
+            if cancel is not None and cancel.is_set():
+                break
+            page.wait_for_timeout(TRANSITION_PENDING_POLL_MS)
+            attempts += 1
+            try:
+                snapshot = provider.read_state(page)
+            except PlaywrightError:
+                self.debug("transition_pending_probe", attempts=attempts,
+                           error="read_failed")
+                continue
+            obs = self._project_observation(page, snapshot)
+            if provider.vod_reader is not None:
+                vod = self._read_vod(page)
+                if vod is not None:
+                    obs = replace(obs, vod_now=vod)
+            derivation = derive(self.record, obs, caps)
+            self.debug("transition_pending_probe", attempts=attempts,
+                       verdict=derivation.verdict)
+        if derivation.verdict == VERDICT_TRANSITION_PENDING:
+            derivation.evidence["pending_exhausted"] = {
+                "attempts": attempts, "poll_ms": TRANSITION_PENDING_POLL_MS}
+        return derivation, snapshot, obs
+
+    def _dispatch_content_transition(self, page: Page, snapshot: dict[str, Any] | None,
+                                     derivation: Derivation, obs: TickObservation) -> None:
+        """内容转移分派：接管三种 → 片尾流程；挂起耗尽/换片 → 中断或清单确认链。"""
+        self.record = derivation.record
+        verdict = derivation.verdict
+        if verdict in (VERDICT_EPISODE_ADVANCED, VERDICT_EPISODE_ADVANCED_BY_COORDINATES,
+                       VERDICT_EPISODE_REPLACED_HEAD):
+            self.debug("transition_takeover", verdict=verdict,
+                       evidence=derivation.evidence)
+            self._finish_episode(snapshot)
+            return
+        axis = (derivation.evidence.get("content_change") or {}).get("axis")
+        if verdict == VERDICT_CONTENT_REPLACED_MID and axis == "duration":
+            # aws：URL 不随集变，时长漂移的换内容交季页清单确认链（语义更强）
+            self._recover_swapped_episode(snapshot, position=obs.position,
+                                          duration=obs.duration)
+            return
+        current = obs.identity if obs.identity is not None else self._page_content_id(page)
+        self._escalate("page_navigated", {
+            "url": page.url, "target_url": self.target_url,
+            "previous_content_id": self.content_id, "content_id": current})
+
+    def _dispatch_steady_state(self, provider: Any, page: Page,
+                               snapshot: dict[str, Any] | None, derivation: Derivation,
+                               obs: TickObservation) -> bool:
+        """稳态/缺位态分派；返回 True 表示本拍到此为止（片尾候选探针继续）。
+
+        缺位态（导航/播放器消失）不更新 last_observed_status——窗口升级依赖它
+        只在真实推进/停滞状态间切换（现行语义）。"""
+        verdict = derivation.verdict
+        if verdict == VERDICT_PAGE_LEFT_DOMAIN:
+            self._escalate("page_navigated", {"url": page.url, "target_url": self.target_url})
+            return True
+        if verdict == VERDICT_NAVIGATING:
+            self.record = derivation.record
+            self._emit_observation("playback_heartbeat", None, "page_navigating")
+            return False
+        if verdict in (VERDICT_PLAYER_MISSING, VERDICT_PLAYER_INVISIBLE):
+            reason = ("feature_player_missing" if verdict == VERDICT_PLAYER_MISSING
+                      else "feature_player_invisible")
+            if self._end_candidate_tick(snapshot, reason=reason):
+                # 候选探针继续：不采纳记录（候选期不计停滞，SiteAutoAdvanceTest 钉死）
+                self._emit_observation("playback_heartbeat", snapshot,
+                                       "feature_player_missing")
+                self.next_sample_at = time.monotonic() + self.sample_interval_seconds
+                return True
+            self.record = derivation.record
+            self._emit_observation("playback_heartbeat", snapshot,
+                                   "feature_player_missing")
+            return False
+        if verdict == VERDICT_SAME_PAUSED:
+            self.record = derivation.record
+            self._emit_observation("playback_heartbeat", snapshot, "paused")
+            if self.last_observed_status != "paused":
+                self.event("playback_paused", snapshot=snapshot)
+            self.last_observed_status = "paused"
+            return False
+        if verdict in (VERDICT_SAME_PLAYING, VERDICT_SEEK_BACK, VERDICT_STALLED_WINDOW):
+            self.record = derivation.record
+            if verdict == VERDICT_STALLED_WINDOW:
+                self.last_observed_status = "stalled"
+                self._emit_observation("playback_heartbeat", snapshot, "not_advancing")
+            else:
+                self.last_observed_status = "playing"
+                self._emit_observation("playback_heartbeat", snapshot, "playing")
+            return False
+        raise RuntimeError(f"unhandled derivation verdict: {verdict!r}")
 
     def _content_error_blocks_playback(self, snapshot: dict[str, Any] | None,
                                        feature: dict[str, Any] | None) -> bool:
@@ -1361,8 +2552,44 @@ class PlaybackWorker:
             return True
         if feature.get("size") == "0x0":
             return True
+        # 暂停是合法状态，而且真暂停时浏览器会主动丢缓冲（readyState 跌到 1 很常见）。
+        # 实测 2026-11-14（Downloads/look）：人工拖到片尾后正片 paused=true / ready=1，
+        # 旧写法把它当「单调站点起不来」升级成 content_or_player_error，监控直接停了。
+        # 真不可播仍会被兑住：位置不动走停滞时间窗，媒体错误走 media_error。
+        if feature.get("paused"):
+            return False
         # Disney+ 在播时 readyState 实测只有 {0,1}，这条判据只对单调站点生效
         return self.provider.monotonic_position and (feature.get("ready") or 0) < 2
+
+    def _content_error_confirmed(self, page: Page, snapshot: dict[str, Any] | None,
+                                 feature: dict[str, Any] | None) -> dict[str, Any]:
+        """升级前复读一轮：文案与低 readyState 都可能只是换流/缓冲的瞬时读数。
+
+        硬信号（没有正片 / 正片被收起 / 媒体错误）不在这里复核 —— 那些已经在
+        ``_content_error_blocks_playback`` 里直接返回 True，且没有任何恢复语义。
+        每轮把读数记进 ``attempts``：事后能从调试日志分清「真的不能播」与
+        「看完就恢复了」，否则现场只剩一句文案。
+        """
+        if feature is None or feature.get("size") == "0x0" or self.provider.player_error(snapshot):
+            return {"blocks": True, "reason": "hard_signal", "attempts": []}
+        attempts: list[dict[str, Any]] = []
+        waited_ms = 0
+        while waited_ms < CONTENT_ERROR_CONFIRM_WAIT_MS:
+            page.wait_for_timeout(CONTENT_ERROR_CONFIRM_POLL_MS)
+            waited_ms += CONTENT_ERROR_CONFIRM_POLL_MS
+            fresh = self.provider.read_state(page)
+            fresh_feature = self.provider.feature_state(fresh)
+            text = self.provider.content_error(fresh)
+            attempts.append({
+                "waited_ms": waited_ms,
+                "text": text,
+                "size": None if fresh_feature is None else fresh_feature.get("size"),
+                "ready": None if fresh_feature is None else fresh_feature.get("ready"),
+                "paused": None if fresh_feature is None else fresh_feature.get("paused"),
+            })
+            if not text or not self._content_error_blocks_playback(fresh, fresh_feature):
+                return {"blocks": False, "attempts": attempts}
+        return {"blocks": True, "reason": "still_blocked", "attempts": attempts}
 
     def _record_content_notice(self, snapshot: dict[str, Any] | None, message: str) -> None:
         """非阻断性页面提示：只说一次，不停监控也不升级。
@@ -1403,7 +2630,11 @@ class PlaybackWorker:
         }
 
     def seek_to_start(self, params: dict[str, Any]) -> dict[str, Any]:
-        """把正片回到开头。两站机制不同，均封在 provider.seek_to_start。
+        """把正片回到开头。四站机制不同，均封在 provider.seek_to_start。
+
+        **先暂停、再 seek**（`_seek_to_start`）：播放态拖动期间位置按 1.00x 继续走，
+        落点读数就不准；暂停态位置冻结，1.5 秒后读到的就是真实落点。命令结束前把自己
+        那次暂停恢复掉（原本就暂停的不碰）。
 
         **必须重置 ``last_position``/``stall_samples``/``last_advance_at``**：监控判推进靠
         ``position > last_position + 0.1``，而 seek 后位置从（比如）600 秒跌到 0，
@@ -1412,7 +2643,9 @@ class PlaybackWorker:
         算成「很久没推进」。
 
         ``wait_controls``（默认 true）：seek 本身必然唤出进度条（拖动与点按钮都是真实
-        输入），不等就是一直挂在画面上。传 false 可立即返回（宿主自己掌控时延）。
+        输入），不等就是一直挂在画面上；恢复播放也是最后一次状态变更（Netflix 实测
+        「暂停→播放」必唤出，~2.2s 自消），所以恢复之后还会再等一次消退。传 false
+        可立即返回（宿主自己掌控时延）。
         """
         self._require_context()
         requested_session = params.get("session_id")
@@ -1434,13 +2667,15 @@ class PlaybackWorker:
 
         before = provider.read_state(page)
         before_t = provider.time_of(before)
+        was_paused = paused_of_state(provider, before)
         before_duration = None
         feature = provider.feature_state(before)
         if feature is not None:
             before_duration = provider.duration_of(feature)
 
-        with self.automation_log_to_stderr():
-            result = provider.seek_to_start(page, before)
+        # 同 monitor/start：先暂停、再 seek。这条命令原本不动播放状态，所以结束时
+        # 要把自己造成的那次暂停恢复掉（原本就暂停的不碰）。
+        result, pause_state = self._seek_to_start(page, before)
 
         # seek 会让播放器短暂重载；等它就绪，否则紧接着的采样会读到
         # readyState=0 的占位元数据（实测 HBO 会先出现 dur=360000 的占位值）。
@@ -1465,6 +2700,20 @@ class PlaybackWorker:
             fade_started_at = time.monotonic()
             controls_hidden = provider.wait_controls_hidden(page)
             controls_fade_seconds = round(time.monotonic() - fade_started_at, 2)
+        # 这次暂停是本命令自己加的，必须还给调用方：原本就是暂停态的不碰
+        # （``was_paused`` 读不到时也不碰，不拿猜测去改用户的播放状态）。
+        resume_state = (self._set_playback_state(page, True)
+                        if was_paused is False else None)
+        # 恢复是最后一次状态变更：Netflix 实测「暂停→播放」必唤出进度条（~2.2s 自消，
+        # 与输入方式无关），所以恢复之后要再等一次消退（不唤出的站瞬时返回）。
+        # 门槛与上一次消退等待一致（landed 且 wait_controls）：失败路径要尽快返回诊断。
+        resumed_controls_hidden: bool | None = None
+        resumed_controls_fade_seconds: float | None = None
+        if landed and wait_controls and resume_state is not None:
+            resumed_fade_started_at = time.monotonic()
+            resumed_controls_hidden = provider.wait_controls_hidden(page)
+            resumed_controls_fade_seconds = round(
+                time.monotonic() - resumed_fade_started_at, 2)
         self.event("seek_to_start", before_t=before_t, after_t=after_t,
                    landed_at_start=landed, mechanism=result.get("mechanism"),
                    controls_hidden=controls_hidden)
@@ -1483,6 +2732,13 @@ class PlaybackWorker:
             # null = 没等（wait_controls=false 或没落在开头），不是「已消退」
             "controls_hidden": controls_hidden,
             "controls_fade_seconds": controls_fade_seconds,
+            # 本命令自己暂停的那次是否已恢复（原本就暂停时两者都为 null，表示没动状态）
+            "paused_for_seek": pause_state["ok"],
+            "resumed": None if resume_state is None else resume_state["ok"],
+            "resume_mechanism": None if resume_state is None else resume_state["mechanism"],
+            # null = 没等（没恢复 / wait_controls=false / 没落在开头），不是「已消退」
+            "resumed_controls_hidden": resumed_controls_hidden,
+            "resumed_controls_fade_seconds": resumed_controls_fade_seconds,
             "detail": result,
         }
 
@@ -1516,6 +2772,12 @@ class PlaybackWorker:
             )
         self.fullscreen_requested = wanted
         self.fullscreen_restore_attempts = 0
+        # 进/退 DOM 全屏也可能是“站点重挂播放器壳”的瞬间：给一小段轮询预算，
+        # 别把「壳正在重建」当成「页面没有播放器」。
+        player_result = self._player_fullscreen(
+            page, self.provider, wanted, wait_ms=PLAYER_FULLSCREEN_TAIL_MS)
+        if player_result is not None:
+            result = {**result, "player_fullscreen": player_result}
         self.fullscreen = result if wanted else None
         self.event("fullscreen_changed", fullscreen=wanted, already=bool(result.get("already")),
                    geometry=result.get("geometry"))
@@ -1573,9 +2835,515 @@ class PlaybackWorker:
             "monitor_stopped": monitor_stopped,
         }
 
+    # ---- 单集连续：片尾内部切集的识别、推导与执行（站点动作在 Provider.episodes） ----
+
+    def _manual_intervention(self, reason: str, **context: Any) -> None:
+        """统一人工处理事件：所有「程序无法安全继续」的情况都走这里。"""
+        self.log(f"manual intervention required: {reason}")
+        self.record_fault("manual_intervention", reason=reason, **context)
+        self.event("manual_intervention_required", reason=reason,
+                   provider=self.provider.id, episode=self._episode_state().anchor, **context)
+
+    def _handles_episode_flow(self) -> bool:
+        """片尾切集是否由该站点支持（provider 侧装了 EpisodeAdapter 才算）。"""
+        return self.provider.episodes is not None
+
+    def _episode_state(self) -> EpisodeContinuity:
+        """切集状态机（站点无关）；__new__ 构造的测试路径没有 __init__，按需补建。"""
+        if self.episodes is None:
+            self.episodes = EpisodeContinuity()
+        return self.episodes
+
+    def _playing_feature(self, page: Page) -> dict[str, Any] | None:
+        """读到「正在播的正片」（长、未暂停、有画面且非静音）则返回其状态。"""
+        state = self.provider.read_state(page)
+        feature = self.provider.feature_state(state) if state is not None else None
+        if not feature or feature.get("paused") or feature.get("muted"):
+            return None
+        if (feature.get("dur") or 0) <= 300 or feature.get("size") == "0x0":
+            return None
+        return feature
+
+    def _pause_feature(self, page: Page) -> float | None:
+        """暂停正片并返回暂停位置；确认失败抛 CommandError。"""
+        control = self._set_playback_state(page, False)
+        if not control.get("ok"):
+            raise CommandError(
+                "pause_not_confirmed",
+                "The feature player did not confirm paused.",
+                {"mechanism": control.get("mechanism")},
+            )
+        state = self.provider.read_state(page)
+        return self.provider.time_of(state)
+
+    def _close_player(self, page: Page) -> None:
+        """Escape 关闭播放器覆盖层，并验证正片已从 DOM 消失（0x0 或无正片）。
+
+        只按键不够：焦点不在播放器上时 Escape/Space 都会被丢弃（见
+        ``CLOSE_PLAYER_FIRST_ESCAPE_SECONDS`` 的实测依据），所以第二趟先在画面中心
+        做一次真实点击把输入交给播放器再按；判据始终是轮询正片是否真的消失，
+        失败时把当时的状态带出去（旧写法只留一句 message，现场无法复盘）。
+        """
+        attempts: list[str] = []
+        for action, timeout_seconds in (
+                ("escape", CLOSE_PLAYER_FIRST_ESCAPE_SECONDS),
+                ("click+escape", CLOSE_PLAYER_RETRY_TIMEOUT_SECONDS)):
+            if action == "click+escape":
+                self._click_player_area(page)
+            page.keyboard.press("Escape")
+            attempts.append(action)
+            if self._wait_player_closed(page, timeout_seconds):
+                return
+        raise CommandError(
+            "player_not_closed", "The player overlay did not close after Escape.",
+            {"attempts": attempts, **self._player_close_evidence(page)})
+
+    def _try_close_player(self, page: Page) -> dict[str, Any] | None:
+        """尽力关掉播放器覆盖层；关不掉返回失败现场，不抛错。
+
+        身份只靠详情页 DOM（``read_prime_inventory`` 不筛可见性），而识别成功后紧接着
+        ``launch_selection`` 就会 ``goto(集入口?autoplay=1)``，覆盖层本来会被导航丢掉，
+        所以「关不掉」不该单独判整轮失败（2026-11-14 实测：``activeElement`` 已在
+        ``#dv-web-player-3``、``hasFocus=true``，两次 Escape + 画面中心点击对播放器
+        均零效果，旧写法直接把 ``monitor/start`` 报成 422）。
+
+        ``_close_player`` 的致命语义保留给片尾切集（那里不关掉就回不到季页）。
+        """
+        try:
+            self._close_player(page)
+        except CommandError as exc:
+            return {"code": exc.code, "message": str(exc), "details": exc.details}
+        return None
+
+    def _wait_player_closed(self, page: Page, timeout_seconds: float) -> bool:
+        """轮询正片是否已从 DOM 消失；返回 False 表示到预算仍占着画面。"""
+        waited = 0.0
+        while True:
+            feature = self.provider.feature_state(self.provider.read_state(page))
+            if not feature or feature.get("size") == "0x0":
+                return True
+            if waited >= timeout_seconds:
+                return False
+            page.wait_for_timeout(CLOSE_PLAYER_POLL_MS)
+            waited += CLOSE_PLAYER_POLL_MS / 1000.0
+
+    def _click_player_area(self, page: Page) -> None:
+        """在画面中心做一次真实点击：这是把键盘焦点交给播放器覆盖层的实测手段。"""
+        try:
+            metrics = page.evaluate(VIEWPORT_JS) or {}
+        except PlaywrightError:
+            metrics = {}
+        width = metrics.get("w") if isinstance(metrics.get("w"), (int, float)) else 1600
+        height = metrics.get("h") if isinstance(metrics.get("h"), (int, float)) else 900
+        page.mouse.click(width / 2, height / 2)
+
+    def _player_close_evidence(self, page: Page) -> dict[str, Any]:
+        """关播放器失败时的现场：正片读数 + DOM 焦点，供失败后复盘。"""
+        state = self.provider.read_state(page)
+        evidence: dict[str, Any] = {
+            "feature": self.provider.feature_state(state),
+            "url": safe_url(page.url),
+        }
+        try:
+            evidence["dom"] = page.evaluate(CLOSE_PLAYER_DOM_JS)
+        except PlaywrightError as exc:
+            evidence["dom"] = {"error": exc.__class__.__name__}
+        return evidence
+
+    def _episode_payload(self, landed: dict[str, Any]) -> dict[str, Any]:
+        """就绪事件的公共字段：集身份 + 暂停位置 + 通用播放元数据。
+
+        ``episode`` 保持历史形状（季/集号读不到就省略键，Netflix 只有 ``detail_id``）；
+        ``media`` 是四站同形状的描述性元数据（固定键、未知为 null），归一化在
+        ``media_metadata.normalize_media``：站点模块给原文，worker 用锚点与落地时长兜底。
+        """
+        anchor = self._episode_state().anchor
+        if anchor is None or not anchor.get("detail_id"):
+            raise CommandError("episode_identity_unknown", "No episode anchor is recorded.")
+        payload: dict[str, Any] = {
+            "provider": self.provider.id,
+            "episode": {key: anchor[key] for key in ("season", "episode", "detail_id")
+                        if anchor.get(key) is not None},
+        }
+        if landed.get("position_seconds") is not None:
+            payload["position_seconds"] = landed["position_seconds"]
+        payload["media"] = normalize_media(
+            landed.get("media"),
+            content_id=anchor.get("detail_id"),
+            season=anchor.get("season"),
+            episode=anchor.get("episode"),
+            duration_seconds=landed.get("duration_seconds"),
+            source="episode_anchor",
+        )
+        return payload
+
+    def _episode_controls(self) -> EpisodeControls:
+        """把 worker 的播放控制交给站点模块（页面动作的站点差异在那边）。"""
+        return EpisodeControls(
+            playing=self._playing_feature,
+            pause=self._pause_feature,
+            close_player=self._close_player,
+            wait_advance=self._wait_for_advance,
+            reveal=hover_visible_player,
+            cancelled=self.cancel_requested.is_set,
+        )
+
+    def _finish_episode(self, snapshot: dict[str, Any] | None) -> None:
+        """片尾收口：先按原语义发 playback_ended，再在内部把下一集备好。
+
+        切集是内部行为（没有对外命令）：宿主只消费事件并 stop/start，下一集由站点
+        模块（`Provider.episodes`）切过去并暂停在起点，随后发 next_episode_ready；
+        下一次 monitor/start 直接续播即可。
+        """
+        self.monitoring = False
+        self.next_sample_at = None
+        self.state = WorkerState.ENDED
+        # 片尾收口：下一集会暂停在起点等待宿主 stop/start，控件浮层恢复可见便于人工核对
+        self._set_overlay_hidden(self.page, False)
+        self.end_candidate = None
+        if self._handles_episode_flow():
+            self._episode_state().note_episode_ended()
+        self._emit_observation("playback_ended", snapshot, "ended")
+        self._prepare_next_episode()
+
+    def _prepare_next_episode(self) -> None:
+        """片尾那一拍就切集：成功则下一集已就绪并暂停在起点。"""
+        if not self._handles_episode_flow() or self.page is None or self.page.is_closed():
+            return
+        try:
+            self._advance_episode(self.page, pause_at_start=True)
+        except OperationCancelled:
+            # 宿主在片尾 stop/close（两者都预先置 cancel_requested）：切集让位，
+            # 下一次 monitor/start 的 _take_episode_flow 会补做。
+            self.log("episode advance cancelled by stop_monitor; the next monitor/start will finish it")
+        except CommandError as exc:
+            self._episode_state().note_blocked(exc.code, exc.details)
+        except PlaywrightError as exc:
+            # 没写 debug 就看不出「切集到底跑到哪一步失败」：本分支只记状态机，不发人工事件
+            self.debug("episode_advance_failed", code="inventory_unreadable",
+                       error=exc.__class__.__name__)
+            self._episode_state().note_blocked("inventory_unreadable",
+                                               {"error": exc.__class__.__name__})
+
+    def _take_episode_flow(self, page: Page) -> bool:
+        """monitor/start 侧兜底：片尾那次切集被打断时在这里补做。
+
+        返回 True 表示页面已被导航到下一集入口，调用方必须重读页面事实。
+        """
+        if not self._handles_episode_flow() or not self._episode_state().needs_advance():
+            return False
+        blocked = self._episode_state().blocked_error()
+        if blocked is not None:
+            code, details = blocked
+            raise CommandError(
+                code,
+                "The next episode could not be prepared after the previous one ended.",
+                details,
+            )
+        self._advance_episode(page, pause_at_start=False)
+        return True
+
+    def _selection_anchor(self, selection: dict[str, Any] | None) -> str | None:
+        """把起播时的选择转成「片尾反查清单用」的集锚点。
+
+        ``entry_url`` 是 hero 反查出来的集入口地址（最直接）；补做完切集的分支会把
+        ``entry_url`` 置空、只留落地集 ID，此时用 ``/detail/<id>``——
+        ``pv_episodes.entry_detail_id`` 只看路径里的 ``detail/<id>`` 段，不要求绝对地址。
+        """
+        if not selection:
+            return None
+        entry_url = selection.get("entry_url")
+        if isinstance(entry_url, str) and entry_url:
+            return entry_url
+        detail_id = selection.get("detail_id")
+        return f"/detail/{detail_id}" if detail_id else None
+
+    def _advance_episode(self, page: Page, *, pause_at_start: bool) -> dict[str, Any]:
+        """片尾切集：页面动作交站点模块（Provider.episodes），这里只管状态机与事件。
+
+        站点模块只抛 ``CommandError``（含 ``no_next_episode`` / ``inventory_unreadable`` /
+        ``episode_landing_mismatch`` 等）；这里统一发 ``manual_intervention_required``，
+        失败不做自动回滚，错误码留给下一次 ``monitor/start`` 原样报出。
+        """
+        adapter = self.provider.episodes
+        if adapter is None:
+            raise CommandError(
+                "episode_flow_not_supported",
+                f"{self.provider.label} does not implement automatic next-episode playback.",
+                {"provider": self.provider.id},
+            )
+        # 切集是监控拍/stop 内的后台动作，除事件外没有其它落点；不写调试日志的话，
+        # 失败只能靠猜（实测 Carrie 一轮：debug 日志里完全看不到切集做到哪一步）。
+        self.debug("episode_advance_started", pause_at_start=pause_at_start,
+                   previous_id=self.content_id, season_url=self.season_url,
+                   detail_url=self.detail_url)
+        try:
+            landed = adapter.advance(
+                page, self._episode_controls(), pause=pause_at_start,
+                previous_id=self.content_id, season_url=self.season_url,
+                detail_url=self.detail_url, target_url=self.target_url,
+                started_label=getattr(self, "started_episode_label", None),
+                current_entry_url=getattr(self, "started_episode_entry_url", None),
+            )
+        except CommandError as exc:
+            self.debug("episode_advance_failed", code=exc.code, details=exc.details)
+            # 站点模块把页面上下文放进 details，这里原样带进人工事件
+            self._manual_intervention(exc.code, **exc.details)
+            raise
+        self.debug("episode_advance_landed", anchor=landed.get("anchor"),
+                   url=safe_url(page.url), mechanism=landed.get("mechanism"),
+                   clicked=landed.get("clicked"), range=landed.get("range"),
+                   inventory=landed.get("inventory"))
+        if landed.get("duration_seconds") is None:
+            landed["duration_seconds"] = self._episode_duration(page)
+        self._episode_state().note_advanced(landed["anchor"], paused=pause_at_start)
+        # 新集的锚点就是下一次片尾的「刚播完的集」：不刷新的话连切两集会拿旧集推导
+        self.started_episode_entry_url = landed["anchor"].get("entry_url")
+        self.detail_url = safe_url(page.url)
+        self.content_id = self._page_content_id(page)
+        if self.state is WorkerState.ENDED:
+            self.state = WorkerState.BROWSER_OPEN
+        # 只有「片尾自备下一集」才发事件（此时正片暂停在起点）；start 侧补做不发，
+        # 因为调用方就在那次 start 里，monitor_started 就是就绪信号。
+        if pause_at_start:
+            self.event("next_episode_ready", **self._episode_payload(landed))
+        return landed
+
+    def _page_content_id(self, page: Page) -> str | None:
+        """当前页面的内容身份（仅声明了 ``content_identity`` 的站点，如 Netflix）。"""
+        identity_of = self.provider.content_identity
+        if identity_of is None:
+            return None
+        return identity_of(self.provider.read_state(page))
+
+    def _episode_duration(self, page: Page) -> float | None:
+        """刚落地的这一集时长（秒）；读不到返回 None（不填 0）。
+
+        站点字段名不同（Prime ``dur`` / media 探针 ``duration``），统一经
+        ``provider.duration_of`` 抹平。Disney+ 的 MSE 流实测 ``duration`` 恒为 null，
+        所以那里这条永远是 null —— 契约允许，别当失败。
+        """
+        try:
+            state = self.provider.read_state(page)
+        except PlaywrightError:
+            return None
+        feature = self.provider.feature_state(state) if state is not None else None
+        if not feature or feature.get("size") == "0x0":
+            return None
+        return self.provider.duration_of(feature)
+
+    def _end_candidate_tick(self, snapshot: dict[str, Any] | None, *, reason: str) -> bool:
+        """片尾候选：正片消失/不可见时，先确认是否已进入预期下一集。
+
+        实测（2026-11-13，aws「La lista final」T2 E2）：最后一拍正片 ``t=3402.70``、
+        ``duration=3408`` 仍在播，下一拍站点已把播放器收起（``0x0``、``t=0``、
+        ``paused=true``），``ended`` 与 ``t>=duration-1`` 都落在两拍之间；
+        旧逻辑连数三拍 ``feature_player_missing`` 就升级 ``playback_stalled``，
+        ``playback_ended`` 永远发不出去。
+
+        所以这一拍不再直接计停滞，而是问站点自己的内库：「现在在播的是不是预期的
+        下一集」（``confirm_swap``，只读）。三态：
+
+        - 确认 → 按片尾收口（发 ``playback_ended``）；
+        - 确认不了且额度未尽 → 留在候选，下拍再试（不计停滞）；
+        - 额度用尽 → 清候选、返回 False，由调用方按原逻辑计拍并升级（不猜）。
+
+        纯内部状态：不发新事件，心跳 status 仍用旧值；转换记录进调试日志（``force=True``，
+        开不开 ``/v1/debug`` 都落盘）。
+        """
+        if not self.provider.end_candidate or self.end_candidate_exhausted:
+            return False
+        page = self.page
+        if page is None or page.is_closed():
+            return False
+        candidate = self.end_candidate
+        if candidate is None:
+            candidate = {
+                "reason": reason,
+                "entered_at": utc_now(),
+                "attempts": 0,
+                "last_position": self.last_position,
+                "last_duration": self.last_duration,
+                "url": safe_url(page.url),
+            }
+            self.end_candidate = candidate
+            self.debug("ending_candidate_entered", force=True,
+                       session_id=self.session_id, reason=reason,
+                       last_position=self.last_position,
+                       last_duration=self.last_duration,
+                       started_label=self.started_episode_label,
+                       url=candidate["url"])
+        adapter = self.provider.episodes
+        confirm = getattr(adapter, "confirm_swap", None) if adapter is not None else None
+        if confirm is None:
+            # 没有确认手段就不要反复进候选（每次都会无果而终，还拖慢停滞升级）
+            self.end_candidate_exhausted = True
+            self._end_candidate_finish("ending_candidate_unconfirmed",
+                                       {"confirm_reason": "no_confirm_hook"})
+            return False
+        candidate["attempts"] += 1
+        try:
+            verdict = confirm(page, season_url=self.season_url,
+                              detail_url=self.detail_url, target_url=self.target_url,
+                              started_label=self.started_episode_label)
+        except PlaywrightError as exc:
+            verdict = {"confirmed": False, "reason": "inventory_unreadable",
+                       "error": exc.__class__.__name__}
+        if verdict.get("confirmed"):
+            self._end_candidate_finish(
+                "ending_candidate_confirmed",
+                {"attempts": candidate["attempts"],
+                 "confirm_reason": verdict.get("reason"),
+                 "recorded": verdict.get("recorded"),
+                 "expected": verdict.get("expected"),
+                 "current": verdict.get("current")})
+            self._finish_episode(snapshot)
+            return True
+        if candidate["attempts"] >= END_CANDIDATE_MAX_ATTEMPTS:
+            self.end_candidate_exhausted = True
+            self._end_candidate_finish(
+                "ending_candidate_unconfirmed",
+                {"attempts": candidate["attempts"],
+                 "confirm_reason": verdict.get("reason"),
+                 "expected": verdict.get("expected"),
+                 "current": verdict.get("current"),
+                 "page_detail_id": verdict.get("page_detail_id")})
+            return False
+        # 还在额度内：只记一条可关的探针，不刷强制日志
+        self.debug("ending_candidate_probe", session_id=self.session_id,
+                   attempts=candidate["attempts"],
+                   confirm_reason=verdict.get("reason"))
+        return True
+
+    def _end_candidate_finish(self, event: str, evidence: dict[str, Any]) -> None:
+        """候选状态收口：先写一条强制日志，再清状态（保证日志与后续事件可对账）。"""
+        candidate = self.end_candidate or {}
+        payload = {"reason": candidate.get("reason"),
+                   "entered_at": candidate.get("entered_at"),
+                   "attempts": candidate.get("attempts"),
+                   "last_position": candidate.get("last_position"),
+                   "last_duration": candidate.get("last_duration")}
+        payload.update(evidence)
+        self.debug(event, force=True, session_id=self.session_id, **payload)
+        self.end_candidate = None
+
+    def _episode_replaced(self, snapshot: dict[str, Any] | None) -> bool:
+        """【已由 playback_transitions.derive 取代，仅因 tests/test_playback_worker_protocol.py
+        直接调用而保留（EpisodeReplacedTest）】原语义：
+
+        站点自己把内容换成了另一集（不是我们切的），且上一拍确实已接近片尾。
+        实测 Netflix 的无缝连播在片尾前约 25 秒就自动切到下一集，所以「位置到达时长」
+        永远等不到；不认这个信号的话，切集后位置从 0 重新计数，旧位置又很大，会被
+        “未推进”一直逼到 ``playback_stalled`` 把监控停掉。
+
+        反过来，上一拍离片尾还很远时不能这么判：那是用户中途换了内容，属于中断。
+        两条判据：
+
+        - **已知时长**（Prime / Netflix / HBO）：上一拍位置在片尾窗口内；
+        - **时长读不到的非单调站点**（Disney+ 的 MSE 流 ``duration`` 恒为 null）：
+          新内容从片头起播（位置 ≤ ``EPISODE_START_WINDOW_SECONDS``）就是“播放器换了
+          一条内容”的播放侧签名。它无法区分“站点自动连播”与“用户手动换片”——
+          后者的代价是被当成切集接管（暂停在新内容起点并发 ``next_episode_ready``），
+          而按旧逻辑会升级成 ``page_navigated`` 中断并由恢复流程导航回**已播完的那一集**。
+        """
+        identity_of = self.provider.content_identity
+        if identity_of is None or not self.content_id:
+            return False
+        current = identity_of(snapshot)
+        if current is None or current == self.content_id:
+            return False
+        near_end = (
+            self.last_position is not None
+            and self.last_duration is not None
+            and self.last_position >= self.last_duration - EPISODE_END_WINDOW_SECONDS
+        )
+        if near_end:
+            return True
+        if self.provider.monotonic_position:
+            return False
+        position = self.provider.time_of(snapshot)
+        return bool(
+            position is not None
+            and position <= EPISODE_START_WINDOW_SECONDS
+            and self.last_position is not None
+            and self.last_position > EPISODE_START_WINDOW_SECONDS
+        )
+
+    def _recover_swapped_episode(self, snapshot: dict[str, Any] | None, *,
+                                 position: float | None,
+                                 duration: float | None) -> None:
+        """「换了内容但无法确认」的恢复入口：确认是站点连播就并入片尾流程。
+
+        确认是**只读**的（清单锚点与 hero 都在播放器覆盖层底下，不必关播放器），
+        由 ``EpisodeAdapter.confirm_swap`` 提供（目前仅 aws 有季页清单可查；
+        netflix/disneyplus 的身份在 URL、hbo 无切集流程，没有确认手段）。
+        确认成功 ⇒ ``_finish_episode``（``playback_ended`` → 切集 →
+        ``next_episode_ready``，与正常片尾同一流程）；确认失败 ⇒ 人工事件，
+        绝不静默继续录，也不走 ``_escalate``（那会写旧剧集的恢复目标并触发
+        宿主自动重试回旧剧集 —— 方向就错了）。
+        """
+        page = self.page
+        if page is None or page.is_closed():
+            return
+        adapter = self.provider.episodes
+        confirm = getattr(adapter, "confirm_swap", None) if adapter is not None else None
+        if confirm is None:
+            self._content_change_manual(snapshot, position=position, duration=duration,
+                                        confirm={"reason": "unsupported_for_provider"})
+            return
+        try:
+            verdict = confirm(page, season_url=self.season_url,
+                              detail_url=self.detail_url, target_url=self.target_url,
+                              started_label=self.started_episode_label)
+        except PlaywrightError as exc:
+            self._content_change_manual(snapshot, position=position, duration=duration,
+                                        confirm={"reason": "inventory_unreadable",
+                                                 "error": exc.__class__.__name__})
+            return
+        if verdict.get("confirmed"):
+            self.debug("content_swap_confirmed", recorded=verdict.get("recorded"),
+                       expected=verdict.get("expected"), current=verdict.get("current"))
+            self._finish_episode(snapshot)
+            return
+        self._content_change_manual(snapshot, position=position, duration=duration,
+                                    confirm=verdict)
+
+    def _content_change_manual(self, snapshot: dict[str, Any] | None, *,
+                               position: float | None, duration: float | None,
+                               confirm: dict[str, Any] | None) -> None:
+        """「换了内容且无法确认是站点连播」的收口：停监控 + 人工事件 + 挡下一次 start。
+
+        ``note_episode_ended`` + ``note_blocked`` 让下一次 ``monitor/start`` 原样报
+        ``content_changed_unconfirmed``（与切集失败同一契约：不静默重播上一集，
+        人工确认后重开会话）。
+        """
+        self.monitoring = False
+        self.next_sample_at = None
+        self.state = WorkerState.ENDED
+        # 换内容无法确认：人工接管，控件浮层必须恢复可见
+        self._set_overlay_hidden(self.page, False)
+        evidence = {
+            "last_position": self.last_position,
+            "last_duration": self.last_duration,
+            "position": position,
+            "duration": duration,
+            "url": safe_url(self.page.url) if self.page else None,
+            "confirm": confirm or {},
+        }
+        self._episode_state().note_episode_ended()
+        self._episode_state().note_blocked("content_changed_unconfirmed", evidence)
+        self.debug("content_change_unconfirmed", **evidence)
+        self._manual_intervention("content_changed_unconfirmed", **evidence)
+
     def stop_monitor(self, params: dict[str, Any]) -> dict[str, Any]:
         """停止监控生命周期：置 cancel_requested 并回 BROWSER_OPEN 态，已结束则保留 ENDED；
-        keep_browser_open=False 时连浏览器一并关闭。返回是否此前确在监控中。"""
+        keep_browser_open=False 时连浏览器一并关闭。返回是否此前确在监控中。
+
+        宿主「片尾立即 stop」接线（playback_ended → monitor/stop → 等 next_episode_ready
+        → monitor/start）的补做点：片尾切集在 monitor_tick 里发起，会被这次 stop 的
+        cancel_requested 打断；若不在这里补做，next_episode_ready 就永远不发，等它才
+        start 的宿主与 Agent 互相等待（实测 2026-11 Carrie：切集被 stop 让位后停摆）。
+        """
         self._require_context()
         requested_session = params.get("session_id")
         if requested_session and requested_session != self.session_id:
@@ -1591,6 +3359,8 @@ class PlaybackWorker:
         self.monitoring = False
         self.next_sample_at = None
         self.stall_samples = 0
+        # 监控结束：控件浮层恢复可见（浏览器保持打开的人工阶段需要它）
+        self._set_overlay_hidden(self.page, False)
         if self.state is not WorkerState.ENDED:
             self.state = WorkerState.BROWSER_OPEN
         self.debug("monitor_stopped", was_monitoring=was_monitoring,
@@ -1598,6 +3368,26 @@ class PlaybackWorker:
         self.event("monitor_stopped", was_monitoring=was_monitoring, keep_browser_open=keep_browser_open)
         if not keep_browser_open:
             self._close_browser(reason="stop_monitor_requested_close", emit_event=True)
+        elif (self._handles_episode_flow()
+              and self._episode_state().needs_advance()
+              and self._episode_state().blocked_error() is None):
+            # 本次 stop 的取消标记已消费：切集期间再来 stop/close 会重新置位并取消，
+            # 剩下的交给下一次 monitor/start 的 _take_episode_flow（既有的兑底不变）。
+            page = self.page if self.page is not None and not self.page.is_closed() \
+                else (self.context.pages[0] if self.context.pages else None)
+            if page is not None:
+                self.cancel_requested.clear()
+                try:
+                    self._advance_episode(page, pause_at_start=True)
+                except OperationCancelled:
+                    self.debug("episode_advance_cancelled", where="stop_monitor")
+                    self.log("stop-side episode advance cancelled; "
+                             "the next monitor/start will finish it")
+                except CommandError as exc:
+                    self._episode_state().note_blocked(exc.code, exc.details)
+                except PlaywrightError as exc:
+                    self._episode_state().note_blocked(
+                        "inventory_unreadable", {"error": exc.__class__.__name__})
         return {**self._browser_data(), "was_monitoring": was_monitoring,
                 "keep_browser_open": keep_browser_open}
 
@@ -1673,16 +3463,23 @@ class PlaybackWorker:
     def dispatch(self, command: dict[str, Any]) -> None:
         """JSON Lines adapter: process then publish its response on stdout.
 
-        stdin 适配器：处理命令并把结果以一行 JSON 写到 stdout 协议通道。
+        stdin 适配器：处理命令并把结果以一行 JSON 写到 stdout 协议通道；命令审计
+        把来源计为 ``stdio``（与 HTTP 适配器的 ``client`` 区分开）。
         """
-        self.emit(self.process_command(command))
+        self.emit(self._execute_command(command, queued_at=None, client="stdio",
+                                        state_before=getattr(self, "state", None)))
 
-    def submit(self, command: dict[str, Any], timeout_seconds: float) -> dict[str, Any]:
+    def submit(self, command: dict[str, Any], timeout_seconds: float,
+               *, client: str | None = None) -> dict[str, Any]:
         """HTTP adapter: queue work and wait without touching Playwright from its request thread.
 
         HTTP 适配器：runtime 未就绪直接返回 worker_not_ready；stop_monitor 预先
         置取消标记以便打断进行中的启动；命令入队后在回执队列上限时等待，超时
         返回 operation_timeout。请求线程全程不触碰 Playwright。
+
+        入队时刻、来源与入队前状态随信封带去核心线程，命令审计靠它们说清
+        「stop 是何时到的、前面压着哪条命令」。超时那一条在这里就地记（命令
+        还没被执行，核心线程无权替它写）。
         """
         if not self.runtime_ready.is_set():
             return self._result_payload(
@@ -1693,15 +3490,99 @@ class PlaybackWorker:
         if command.get("method") in ("stop_monitor", "pause_playback"):
             self.cancel_requested.set()
         reply: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
-        self.commands.put(CommandEnvelope(command=command, reply=reply))
+        envelope = CommandEnvelope(
+            command=command, reply=reply, queued_at=time.monotonic(), client=client,
+            state_before=_state_name(getattr(self, "state", None)),
+            queued_behind=self.commands.qsize(),
+        )
+        self.commands.put(envelope)
         try:
             return reply.get(timeout=timeout_seconds)
         except queue.Empty:
+            envelope.timed_out = True
+            self._log_timeout_stack(command.get("method"))
+            self.record_request(command.get("method"), command.get("params"), ok=False,
+                                error={"code": "operation_timeout"},
+                                queued_at=envelope.queued_at, started_at=None,
+                                queued_behind=envelope.queued_behind, client=client,
+                                state_before=envelope.state_before,
+                                state_after=getattr(self, "state", None), timed_out=True)
             return self._result_payload(
                 command.get("request_id"),
                 ok=False,
                 error=CommandError("operation_timeout", "The automation command did not finish before its timeout."),
             )
+
+    def _execute_envelope(self, envelope: CommandEnvelope) -> dict[str, Any]:
+        """HTTP 命令的信封分支：带上入队上下文执行，回执给 ``submit`` 的等待者。"""
+        return self._execute_command(
+            envelope.command, queued_at=envelope.queued_at, client=envelope.client,
+            state_before=envelope.state_before, queued_behind=envelope.queued_behind,
+            timed_out=envelope.timed_out,
+        )
+
+    def _audit_window(self, key: tuple[Any, ...], window_seconds: float = 1.0) -> int | None:
+        """只读命令失败的审计限速：可写时返回被压掉的条数，窗口内重复返回 None。
+
+        宿主能把同一个失败轮询成每秒几十条（实测 2026-11-12 的 TargetClosed 自旋），
+        而首先要保住的是其它命令的审计行。被压掉的条数不会丢：下一条可写记录带
+        ``suppressed``。改状态的命令永远不过这道闸。
+        """
+        windows = getattr(self, "_audit_windows", None)
+        if windows is None:
+            windows = self._audit_windows = {}
+        now = time.monotonic()
+        last_at, suppressed = windows.get(key, (0.0, 0))
+        if now - last_at < window_seconds:
+            windows[key] = (last_at, suppressed + 1)
+            return None
+        windows[key] = (now, 0)
+        return suppressed
+
+    def _execute_command(self, command: dict[str, Any], *, queued_at: float | None,
+                         client: str | None, state_before: Any,
+                         queued_behind: int = 0, timed_out: bool = False) -> dict[str, Any]:
+        """执行一条命令并写命令审计：改状态的命令成功也记，只读轮询只在失败时记。"""
+        started_at = time.monotonic()
+        result = self.process_command(command)
+        self._publish_browser_state()
+        method = command.get("method")
+        ok = bool(result.get("ok"))
+        if ok and method in READ_ONLY_METHODS:
+            return result
+        error = result.get("error") or {}
+        suppressed = 0
+        if method in READ_ONLY_METHODS:
+            window = self._audit_window((method, error.get("code"), "poll"))
+            if window is None:
+                return result
+            suppressed = window
+        self.record_request(method, command.get("params"), ok=ok, error=error,
+                            queued_at=queued_at, started_at=started_at,
+                            queued_behind=queued_behind, client=client,
+                            state_before=state_before, state_after=getattr(self, "state", None),
+                            timed_out=timed_out, suppressed=suppressed)
+        if not ok:
+            self.record_fault("command_failed", method=method, client=client,
+                              error=error.get("code"), message=error.get("message"),
+                              details=error.get("details"), timed_out=timed_out,
+                              suppressed=suppressed, state_before=_state_name(state_before))
+        return result
+
+    def _log_timeout_stack(self, method: Any) -> None:
+        """命令超时：把核心线程当前的调用栈写进 stderr、调试日志与故障日志。
+
+        ``operation_timeout`` 只是症状：线程卡在某个 Playwright 调用里时，任何日志都写
+        不出来（命令、事件、调试都在那一帧之后），错误 details 也没有信息。这里用
+        ``sys._current_frames`` 读出那一帧，不打断它，只在超时那一刻留下唯一的证据 ——
+        否则现场只剩“超时了”这一个事实，无法定位到具体调用。
+        """
+        frame = sys._current_frames().get(self.thread_ident) if self.thread_ident else None
+        stack = "".join(traceback.format_stack(frame)) if frame is not None else "<no frame>"
+        self.log(f"command {method} timed out; worker thread stack:\n{stack}")
+        self.debug("command_timeout_stack", force=True, method=method,
+                   stack=stack.splitlines())
+        self.record_fault("command_timeout", method=method, stack=stack.splitlines()[-20:])
 
     def _shutdown_command(self) -> dict[str, Any]:
         """shutdown 命令实现：置 running=False 令主循环退出，并关闭浏览器。"""
@@ -1727,12 +3608,47 @@ class PlaybackWorker:
             self.commands.put(command if isinstance(command, dict) else {"_invalid_json": True})
         self.commands.put(None)
 
+    def _install_thread_excepthook(self) -> None:
+        """把线程未捕获异常的 traceback 落进调试日志（保留默认 stderr 行为）。
+
+        默认 hook 只写 stderr，而冻结成 exe 后 stderr 是宿主的管道：宿主不落盘就等于
+        现场全丢（实测 2026-11-12 片尾切集那次，调试日志里只剩 ``command_timeout_stack``
+        的 ``<no frame>``，traceback 无处可查）。
+        """
+        previous = threading.excepthook
+
+        def hook(args: Any) -> None:
+            try:
+                trace = "".join(traceback.format_exception(
+                    args.exc_type, args.exc_value, args.exc_traceback))
+                self.debug("thread_exception", force=True,
+                           thread=getattr(args.thread, "name", None),
+                           error=getattr(args.exc_type, "__name__", None),
+                           traceback=trace.splitlines()[-20:])
+                self.record_fault("thread_exception",
+                                  thread=getattr(args.thread, "name", None),
+                                  error=getattr(args.exc_type, "__name__", None),
+                                  traceback=trace.splitlines()[-20:])
+            except Exception:  # noqa: BLE001 - hook 自己抛错会盖掉原始异常
+                pass
+            previous(args)
+
+        threading.excepthook = hook
+
     def run(self, *, read_stdin: bool = True) -> int:
         """核心线程主循环：启动 Playwright（失败序列化 startup_error 后返回 1），
         可选启动 stdin 读取线程，然后按「下一次采样时间 vs 队列超时」驱动——
         队列为空且到点时执行 monitor_tick，否则处理命令/信封/协议错误。
         退出时保证关闭浏览器、停止 Playwright 并清理就绪事件。
         """
+        self.thread_ident = threading.get_ident()
+        self._install_thread_excepthook()
+        # 进程重启标记：日志被外部截断/轮转时，这是唯一能把“这份文件属于哪次进程”
+        # 对齐到时间轴的一行（实测 2026-11-12 日志被重启清空，事后无法判断断点）。
+        self.debug("worker_start", force=True, frozen=bool(getattr(sys, "frozen", False)),
+                   log_dir=str(getattr(self, "debug_log_path", None)),
+                   requests_log_path=str(getattr(self, "requests_log_path", None)),
+                   faults_log_path=str(getattr(self, "faults_log_path", None)))
         try:
             self.start_runtime()
             self.runtime_ready.set()
@@ -1740,6 +3656,8 @@ class PlaybackWorker:
             self.startup_error = exc.__class__.__name__
             self.runtime_ready.set()
             self.log(traceback.format_exc())
+            self.record_fault("worker_start_failed", error=exc.__class__.__name__,
+                              traceback=traceback.format_exc().splitlines()[-20:])
             self.emit(
                 {
                     "type": "event",
@@ -1753,21 +3671,31 @@ class PlaybackWorker:
             reader = threading.Thread(target=self._reader, name="json-lines-reader", daemon=True)
             reader.start()
         try:
+            next_snapshot_at = time.monotonic() + 5.0
             while self.running:
-                timeout: float | None = None
+                timeout = max(0.0, next_snapshot_at - time.monotonic())
                 if self.monitoring and self.next_sample_at is not None:
-                    timeout = max(0.0, self.next_sample_at - time.monotonic())
+                    timeout = min(timeout, max(0.0, self.next_sample_at - time.monotonic()))
                 try:
                     command = self.commands.get(timeout=timeout)
                 except queue.Empty:
-                    self.monitor_tick()
+                    now = time.monotonic()
+                    if self.monitoring and self.next_sample_at is not None and now >= self.next_sample_at:
+                        self._safe_monitor_tick()
+                    if now >= next_snapshot_at:
+                        next_snapshot_at = time.monotonic() + 5.0
+                        if self.context is not None:
+                            try:
+                                self._browser_data()
+                            except PlaywrightError as exc:
+                                self.log(f"browser snapshot refresh failed: {exc.__class__.__name__}")
                     continue
                 if command is None:
                     self.log("stdin closed; shutting down")
                     self.running = False
                     continue
                 if isinstance(command, CommandEnvelope):
-                    command.reply.put(self.process_command(command.command))
+                    command.reply.put(self._execute_envelope(command))
                     continue
                 if command.get("_invalid_json"):
                     self.emit(
