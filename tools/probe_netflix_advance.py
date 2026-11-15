@@ -107,8 +107,8 @@ def main() -> int:
             try:
                 result = advance_episode(page, controls, pause=True, previous_id=current)
             except CommandError as exc:
-                # 季末就是走这里：没有「下一集」控件 → no_next_episode（生产侧会变成
-                # manual_intervention_required）。把 details 原样打出来当证据。
+                # 季末就是走这里：没有「下一集」控件 → no_next_episode（生产侧单发
+                # next_episode_missing 事件）。把 details 原样打出来当证据。
                 print(f"[RESULT-NO-NEXT] code={exc.code} "
                       f"details={json.dumps(exc.details, ensure_ascii=False)}", flush=True)
                 print(f"[SUMMARY] ok={exc.code == 'no_next_episode'} detail_id={current} "

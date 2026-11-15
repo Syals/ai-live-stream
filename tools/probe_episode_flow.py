@@ -55,7 +55,7 @@ def main() -> int:
         EVENTS.append(event)
         if name == "playback_heartbeat":
             detail = f" status={event.get('status')} stall={event.get('stall_samples')}"
-        elif name == "manual_intervention_required":
+        elif name in ("manual_intervention_required", "next_episode_missing"):
             detail = f" {json.dumps(event, ensure_ascii=False)[:800]}"
         elif name == "next_episode_ready":
             detail = (f" episode={json.dumps(event.get('episode'), ensure_ascii=False)}"
@@ -102,7 +102,7 @@ def main() -> int:
     deadline = time.monotonic() + 240
     while time.monotonic() < deadline:
         names = [event.get("event") for event in EVENTS]
-        if "manual_intervention_required" in names:
+        if "manual_intervention_required" in names or "next_episode_missing" in names:
             break
         if "playback_ended" in names and not state["stopped"]:
             state["stopped"] = True

@@ -572,7 +572,8 @@ def identify_episode(
     播的是 E4、hero 已是 E5，直接用 hero 会跳过 E5），所以 hero 只能当最后回退。
     ``hero_fallback=False`` 用于「播放器已换了内容」的恢复场景：那时 hero 指的是
     **新**集，拿它认「刚播完的」必错（见 confirm_swapped_episode），必须禁用。
-    返回 None 时调用方必须发 ``manual_intervention_required``，不得猜。
+    返回 None 时调用方必须发 ``manual_intervention_required``（``no_next_episode`` 时单发
+    ``next_episode_missing``），不得猜。
     """
     entries = inventory.get("entries") or {}
     for url in detail_urls:

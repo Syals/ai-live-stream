@@ -2837,11 +2837,18 @@ class PlaybackWorker:
 
     # ---- 单集连续：片尾内部切集的识别、推导与执行（站点动作在 Provider.episodes） ----
 
-    def _manual_intervention(self, reason: str, **context: Any) -> None:
-        """统一人工处理事件：所有「程序无法安全继续」的情况都走这里。"""
+    def _manual_intervention(self, reason: str, *,
+                             event_name: str = "manual_intervention_required",
+                             **context: Any) -> None:
+        """统一人工处理事件：所有「程序无法安全继续」的情况都走这里。
+
+        ``event_name`` 只给需要单发事件的场景覆盖（``no_next_episode`` →
+        ``next_episode_missing``）；故障日志仍统一记 ``manual_intervention``，
+        两类日志的分工不变。
+        """
         self.log(f"manual intervention required: {reason}")
         self.record_fault("manual_intervention", reason=reason, **context)
-        self.event("manual_intervention_required", reason=reason,
+        self.event(event_name, reason=reason,
                    provider=self.provider.id, episode=self._episode_state().anchor, **context)
 
     def _handles_episode_flow(self) -> bool:
@@ -3063,6 +3070,7 @@ class PlaybackWorker:
 
         站点模块只抛 ``CommandError``（含 ``no_next_episode`` / ``inventory_unreadable`` /
         ``episode_landing_mismatch`` 等）；这里统一发 ``manual_intervention_required``，
+        唯一例外是 ``no_next_episode`` 单发 ``next_episode_missing``（宿主不必再解 reason），
         失败不做自动回滚，错误码留给下一次 ``monitor/start`` 原样报出。
         """
         adapter = self.provider.episodes
@@ -3087,8 +3095,11 @@ class PlaybackWorker:
             )
         except CommandError as exc:
             self.debug("episode_advance_failed", code=exc.code, details=exc.details)
-            # 站点模块把页面上下文放进 details，这里原样带进人工事件
-            self._manual_intervention(exc.code, **exc.details)
+            # 站点模块把页面上下文放进 details，这里原样带进人工事件。
+            # 「页面没有下一集」单发事件：宿主不必从 manual 的 reason 里二次判断。
+            event_name = ("next_episode_missing" if exc.code == "no_next_episode"
+                          else "manual_intervention_required")
+            self._manual_intervention(exc.code, event_name=event_name, **exc.details)
             raise
         self.debug("episode_advance_landed", anchor=landed.get("anchor"),
                    url=safe_url(page.url), mechanism=landed.get("mechanism"),
