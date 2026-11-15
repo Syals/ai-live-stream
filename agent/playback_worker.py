@@ -1062,6 +1062,7 @@ class PlaybackWorker:
         self.fullscreen = None
         self.fullscreen_restore_attempts = 0
         self.last_content_notice = None
+        self.paused_notice_minute = 0
         self.provider = get_provider(DEFAULT_PROVIDER)
         self.target_url = None
         self.detail_url = None
@@ -1742,6 +1743,9 @@ class PlaybackWorker:
         self.started_episode_entry_url = self._selection_anchor(selection)
         self.paused_head_samples = 0
         self.paused_notice_minute = 0
+        # 起播基线重立：上一段（上一次监控/上一集）的暂停时钟不能带进来，否则
+        # 新内容一开头就暂停会被当成「已经暂停了几百秒」直接升级中断。
+        self.record.paused_since = None
         self.end_candidate = None
         self.end_candidate_exhausted = False
         self.last_duration = provider.duration_of(feature)
@@ -2540,11 +2544,9 @@ class PlaybackWorker:
             if self.last_observed_status != "paused":
                 self.event("playback_paused", snapshot=snapshot)
             self.last_observed_status = "paused"
-            if self._report_long_pause(snapshot,
-                                       derivation.evidence.get("paused_seconds")):
-                # 已升级为 paused_too_long：监控已停，本拍不再做全屏维护/排下一拍
-                return True
-            return False
+            # True = 已升级为 paused_too_long（监控已停），本拍不再做全屏维护/排下一拍
+            return self._report_long_pause(
+                snapshot, derivation.evidence.get("paused_seconds"))
         if verdict in (VERDICT_SAME_PLAYING, VERDICT_SEEK_BACK, VERDICT_STALLED_WINDOW):
             self.record = derivation.record
             self.paused_notice_minute = 0

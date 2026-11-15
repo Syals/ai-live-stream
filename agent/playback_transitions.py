@@ -332,6 +332,10 @@ def _derive_unchanged_content(record: PlaybackRecord, obs: TickObservation,
     """步骤 5：内容没变——播放器状态与位置推导（收编 monitor_tick 后半段）。"""
     evidence: dict[str, Any] = {}
     rec = replace(record)
+    if not obs.paused:
+        # 离开暂停：暂停时钟归零（下一段暂停重新计时）。不能拿 last_advance_at 兼任——
+        # 它在暂停期间每拍都被刷新（暂停是合法状态，不计停滞），差值恒为 0。
+        rec.paused_since = None
 
     # 播完：ended 标记，或位置到达时长（duration>0 防除零/占位）。按任务书顺序
     # 先于 player_missing / paused 判（现行 paused 分支不查位置到尾，属有意差异）。
@@ -365,7 +369,11 @@ def _derive_unchanged_content(record: PlaybackRecord, obs: TickObservation,
         rec.paused_head_samples = 0
         if usable_duration is not None:
             rec.last_duration = usable_duration
+        # 暂停起点只记第一次：paused_seconds 是「已经暂停多久」，阈值判据在 worker。
+        if rec.paused_since is None:
+            rec.paused_since = obs.now
         evidence["paused"] = True
+        evidence["paused_seconds"] = round(max(0.0, obs.now - rec.paused_since), 3)
         return Derivation(VERDICT_SAME_PAUSED, rec, evidence)
 
     position, now = obs.position, obs.now

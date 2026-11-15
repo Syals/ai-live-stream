@@ -93,6 +93,17 @@ class PlaybackRecord:
     （结论消耗时清零）；换内容证据消失（same_paused 且无变化）时清零。
     """
 
+    paused_since: float | None = None
+    """本次暂停首次被观测到的 monotonic 时钟值（与 last_advance_at 同一轴）。
+
+    None = 当前不在暂停。**不能拿 last_advance_at 兼任**：暂停是合法状态，它在
+    暂停期间每拍都被刷新，差值恒为 0。推导层只负责记账并在 same_paused 拍给出
+    ``paused_seconds`` 证据；阈值（长暂停上报/中断）在 worker，纯层不读钟也不判时长。
+
+    离开暂停拍清零（下一段暂停重新计时），``reset_for_content`` 同样清零——
+    换了内容就无从判断「暂停多久」。
+    """
+
     def reset_for_content(self, content_id: str | None, vod: VodInfo | None,
                           duration: float | None) -> None:
         """换内容后的基线重置（起播或转移接管落定后调用，就地修改）。
@@ -110,3 +121,4 @@ class PlaybackRecord:
         self.last_advance_at = None
         self.stall_samples = 0
         self.paused_head_samples = 0
+        self.paused_since = None
