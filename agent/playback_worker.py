@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, TextIO
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from aws_vod import vod_from_selection
@@ -177,9 +178,12 @@ CLOSE_PLAYER_RETRY_TIMEOUT_SECONDS = 6.0
 VIEWPORT_JS = "() => ({w: window.innerWidth, h: window.innerHeight})"
 CLOSE_PLAYER_DOM_JS = r"""() => {
   const ae = document.activeElement;
+  const hit = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2);
+  const describe = el => el ? {tag: el.tagName, id: el.id.slice(0, 60), cls: String(el.className).slice(0, 60)} : null;
   return {
-    activeElement: ae ? {tag: ae.tagName, id: ae.id, cls: String(ae.className).slice(0, 60)} : null,
-    hasFocus: document.hasFocus(),
+    activeElement: describe(ae), hasFocus: document.hasFocus(),
+    hitTarget: describe(hit), visibilityState: document.visibilityState,
+    viewport: {w: window.innerWidth, h: window.innerHeight},
   };
 }"""
 STALL_CONFIRM_PROGRESS_SECONDS = 0.5
@@ -323,6 +327,20 @@ class CommandEnvelope:
     state_before: str | None = None
     queued_behind: int = 0
     timed_out: bool = False
+    # 调用方已放弃等待后仍要把真实结果送回去的出口（request_id 登记表靠它从
+    # "执行中" 转到 "已完成"），否则对账方会一直读到假的 command_in_progress。
+    on_result: Callable[[dict[str, Any]], None] | None = None
+    cancel_generation: int | None = None
+    mutation_generation: int | None = None
+
+
+@dataclass
+class StdioCommand:
+    """A stdin command and its enqueue-time cancellation ordering."""
+
+    command: dict[str, Any]
+    cancel_generation: int | None = None
+    mutation_generation: int | None = None
 
 
 class WorkerState(str, Enum):
@@ -509,12 +527,21 @@ class PlaybackWorker:
         self.stdout = stdout
         self.stderr = stderr
         self.on_event = on_event
-        self.commands: queue.Queue[CommandEnvelope | dict[str, Any] | None] = queue.Queue()
+        self.commands: queue.Queue[CommandEnvelope | StdioCommand | dict[str, Any] | None] = queue.Queue()
         self._browser_snapshot_lock = threading.Lock()
         self._browser_snapshot: dict[str, Any] | None = None
         self.runtime_ready = threading.Event()
         self.startup_error: str | None = None
         self.cancel_requested = threading.Event()
+        # Only queue admission and stop coordination use this lock; never hold it
+        # over Playwright, callbacks, command execution, or waiting for a reply.
+        self._stop_coordination_lock = threading.Lock()
+        self._cancel_generation = 0
+        self._mutation_generation = 0
+        self._active_stop: dict[str, Any] | None = None
+        self._shutdown_requested = False
+        self._executing_stop: tuple[int, int] | None = None
+        self._executing_start_generation: int | None = None
         self.running = True
         self.playwright: Playwright | None = None
         self.context: BrowserContext | None = None
@@ -583,15 +610,15 @@ class PlaybackWorker:
 
     @staticmethod
     def _debug_value(value: Any, key: str = "") -> Any:
-        """递归脱敏调试数据：dict/list 展开遍历，src 或以 url 结尾的字符串值
-        经 safe_url 去 query/fragment，其余原样保留。"""
+        """递归脱敏调试数据：URL 去 query/fragment，包含凭据的 URL 不落盘。"""
         if isinstance(value, dict):
             return {str(item_key): PlaybackWorker._debug_value(item_value, str(item_key))
                     for item_key, item_value in value.items()}
         if isinstance(value, list):
             return [PlaybackWorker._debug_value(item, key) for item in value]
-        if isinstance(value, str) and (key == "src" or key.endswith("url")):
-            return safe_url(value)
+        if isinstance(value, str) and (key in ("src", "href") or key.endswith("url")):
+            clean = safe_url(value)
+            return None if clean is not None and "@" in urlsplit(clean).netloc else clean
         return value
 
     def _append_log_line(self, path: Path | None, payload: dict[str, Any],
@@ -645,7 +672,8 @@ class PlaybackWorker:
                        queued_behind: int = 0,
                        client: str | None = None,
                        state_before: Any = None, state_after: Any = None,
-                       timed_out: bool = False, suppressed: int = 0) -> None:
+                       timed_out: bool = False, suppressed: int = 0,
+                       request_id: str | None = None) -> None:
         """把一条命令写进命令审计日志（常开，不受 /v1/debug 开关影响）。
 
         这是「谁在什么时候发了 monitor/stop」的唯一落盘证据：HTTP 访问日志只进
@@ -656,6 +684,9 @@ class PlaybackWorker:
         ``timed_out`` 表示调用方已放弃等待；同一请求因此可能先有一条 ``executed=false``
         的超时行、后有一条 ``executed=true`` 的实际执行行（命令终究被核心线程取到）。
         ``suppressed`` 是这段时间里被限速压掉的同类只读失败条数（不丢信息，只丢重复）。
+        ``request_id`` 是宿主自己生成的追踪键（HTTP 层可选传入）：宿主卡顿丢了响应后，
+        这行就是它拿同一个 id 回来对账的落盘依据——事件日志没有它，命令审计也就无法
+        回答「那条请求到底执行了没」。
         """
         now = time.monotonic()
         if started_at is None:
@@ -668,6 +699,7 @@ class PlaybackWorker:
             getattr(self, "requests_log_path", None),
             {
                 "at": utc_now(),
+                "request_id": request_id,
                 "method": method,
                 "ok": ok,
                 "error": (error or {}).get("code"),
@@ -725,6 +757,9 @@ class PlaybackWorker:
                 "event_log_enabled": True,
                 "requests_log_path": str(requests_log_path) if requests_log_path else None,
                 "faults_log_path": str(faults_log_path) if faults_log_path else None,
+                "aws_action_audit_error": getattr(self, "_last_aws_action_audit_error", None),
+                "episode_lifecycle_audit_error": getattr(self, "_last_episode_lifecycle_audit_error", None),
+                "empty_title_audit_error": getattr(self, "_last_empty_title_audit_error", None),
                 "log_rotation_bytes": MAX_FILE_BYTES,
                 "log_rotation_backups": BACKUP_COUNT}
 
@@ -1049,7 +1084,12 @@ class PlaybackWorker:
         context = self.context
         session_id = self.session_id
         had_browser = context is not None
-        self.context = None
+        lock = getattr(self, "_stop_coordination_lock", None)
+        if lock is None:  # Some offline tests construct a worker without __init__.
+            self.context = None
+        else:
+            with lock:
+                self.context = None
         self._publish_browser_state()
         self.page = None
         self.browser = None
@@ -1191,8 +1231,20 @@ class PlaybackWorker:
         try:
             page = context.pages[0] if context.pages else context.new_page()
             page.goto(entry_url, wait_until="domcontentloaded", timeout=60_000)
+            dcl_at = time.monotonic()
             placement = position_unique_chrome_window(page.title(), display_target)
             if not placement.get("ok"):
+                if placement.get("reason") == "empty_window_title":
+                    try:
+                        open_attempt_id = str(uuid4())
+                        self.debug("empty_window_title_detected", force=True,
+                                   open_attempt_id=open_attempt_id, session_id=None,
+                                   provider=provider.id, browser=browser,
+                                   display_target=display_target, launch_mode=launch_mode)
+                        self._audit_empty_title(page, dcl_at, provider.id, browser,
+                                                display_target, launch_mode, open_attempt_id)
+                    except Exception as exc:  # noqa: BLE001 - preserve the placement failure.
+                        self._last_empty_title_audit_error = type(exc).__name__
                 raise CommandError(
                     "display_target_failed",
                     f"Could not verify the browser window on the {display_target} display.",
@@ -1223,7 +1275,11 @@ class PlaybackWorker:
             context.close()
             raise
 
-        self.context = context
+        # Publish the context/session pair together for enqueue-time cancellation
+        # checks. The core thread remains the only owner of the context itself.
+        with self._stop_coordination_lock:
+            self.context = context
+            self.session_id = f"{provider.id}-{uuid4()}"
         self.page = page
         self.browser = browser
         self.launch_mode = launch_mode
@@ -1233,7 +1289,6 @@ class PlaybackWorker:
         self.fullscreen = fullscreen_result
         self.fullscreen_restore_attempts = 0
         self.provider = provider
-        self.session_id = f"{provider.id}-{uuid4()}"
         # Netflix：控件浮层从开窗就抑制（人工选片/直接自播阶段也不出现进度条）。
         # 放在这里而不是等 monitor/start：``/watch/<id>`` 会自播，播放器出现得比
         # monitor/start 早得多，晚注入等于让人看一整段进度条。
@@ -1247,10 +1302,62 @@ class PlaybackWorker:
                 self.fullscreen = {**fullscreen_result,
                                    "player_fullscreen": opening_fullscreen}
         self.state = WorkerState.BROWSER_OPEN
-        self.cancel_requested.clear()
+        with self._stop_coordination_lock:
+            if not self._shutdown_requested:
+                self.cancel_requested.clear()
         data = self._browser_data()
         self.event("browser_opened", **data)
         return data
+
+    def _audit_empty_title(self, page: Page, dcl_at: float, provider: str,
+                           browser: str, display_target: str, launch_mode: str,
+                           open_attempt_id: str) -> None:
+        """Read-only, error-path observations; never use them to retry placement."""
+        started = time.monotonic()
+        samples = []
+        became_nonempty = False
+        for index in range(5):
+            if index and time.monotonic() - started >= 2.0:
+                break
+            sample: dict[str, Any] = {"at": utc_now(),
+                "elapsed_since_dcl_ms": round((time.monotonic() - dcl_at) * 1000)}
+            try:
+                # Locator timeout bounds waiting for an HTML document during navigation.
+                observed = page.locator("html").evaluate(
+                    """() => ({length: document.title.length,
+                        ready: document.readyState, visibility: document.visibilityState,
+                        url: location.origin})""", timeout=250)
+                length = observed["length"]
+                if not isinstance(length, int) or isinstance(length, bool) or length < 0:
+                    raise ValueError("invalid title length")
+                origin = urlsplit(observed["url"])
+                host = origin.hostname
+                domain = next((allowed for allowed in get_provider(provider).host_domains
+                               if host and (host == allowed or host.endswith("." + allowed))), None)
+                sample.update(title_empty=length == 0, title_length=length,
+                              ready=observed["ready"] if observed["ready"] in
+                              ("loading", "interactive", "complete") else None,
+                              visibility=observed["visibility"] if observed["visibility"] in
+                              ("visible", "hidden", "prerender") else None,
+                              url_scheme=origin.scheme if origin.scheme in ("http", "https") else None,
+                              host_domain=domain)
+                became_nonempty |= length > 0
+            except Exception as exc:
+                sample.update(uncertain=True, error_class=type(exc).__name__)
+                samples.append(sample)
+                break
+            samples.append(sample)
+            if became_nonempty:
+                break
+            remaining = 2.0 - (time.monotonic() - started)
+            if index < 4 and remaining > 0:
+                time.sleep(min(0.4, remaining))
+        self.debug("empty_window_title_audit", force=True, provider=provider,
+                   browser=browser, display_target=display_target, launch_mode=launch_mode,
+                   session_id=None, open_attempt_id=open_attempt_id,
+                   initial_title_empty=True, became_nonempty=became_nonempty,
+                   uncertainty="samples_only_not_continuous; read errors or navigation may obscure state",
+                   samples=samples)
 
     def _wait_page_ready(self, page: Page, provider: Provider) -> None:
         """入口是详情页时，轮询 provider 的 ready 判据，直到满足或超预算。
@@ -1600,7 +1707,12 @@ class PlaybackWorker:
         selected_detail_url = safe_url(page.url)
         self.state = WorkerState.STARTING
         self._publish_browser_state()
-        self.cancel_requested.clear()
+        generation = getattr(self, "_executing_start_generation", None)
+        if generation is None:
+            self.cancel_requested.clear()
+        elif not self._consume_stop_cancellation(generation):
+            self.state = WorkerState.BROWSER_OPEN
+            raise CommandError("start_cancelled", "Playback start was cancelled by stop_monitor.")
         initial = provider.read_state(page)
         if initial is None:
             self.state = WorkerState.BROWSER_OPEN
@@ -2923,19 +3035,97 @@ class PlaybackWorker:
             self.episodes = EpisodeContinuity()
         return self.episodes
 
+    def _audit_aws_player_action(self, page: Page, stage: str, *,
+                                 state: Any = ..., **details: Any) -> None:
+        """Capture bounded diagnostics without replacing the player action's result."""
+        if self.provider.id != "aws" or getattr(self, "debug_log_path", None) is None:
+            return
+        fields = ("size", "dur", "t", "paused", "ended", "ready", "muted", "network")
+
+        def summarize(item: dict[str, Any]) -> dict[str, Any]:
+            result = {}
+            for key in fields:
+                value = item.get(key)
+                result[key] = value[:120] if isinstance(value, str) else (
+                    value if value is None or isinstance(value, (int, float, bool)) else type(value).__name__)
+            return result
+
+        try:
+            if state is ...:
+                state = self.provider.read_state(page)
+            page_url = safe_url(page.url)
+            if page_url is not None and "@" in urlsplit(page_url).netloc:
+                page_url = None
+            readable = isinstance(state, dict) and "featurePlayer" in state
+            snapshot: dict[str, Any] = {"url": page_url[:2048] if page_url else None,
+                                        "readable": readable}
+            if isinstance(state, dict):
+                if not readable:
+                    snapshot["state_error"] = "feature_field_missing"
+                feature = self.provider.feature_state(state)
+                snapshot["feature"] = summarize(feature) if isinstance(feature, dict) else None
+                videos = state.get("videos")
+                snapshot["video_count"] = len(videos) if isinstance(videos, list) else None
+                snapshot["videos"] = [summarize(video) for video in videos[:8] if isinstance(video, dict)] \
+                    if isinstance(videos, list) else None
+            try:
+                dom = page.evaluate(CLOSE_PLAYER_DOM_JS)
+                snapshot["dom"] = ({key: dom.get(key) for key in
+                                    ("activeElement", "hasFocus", "hitTarget", "visibilityState", "viewport")}
+                                   if isinstance(dom, dict) else None)
+            except PlaywrightError as exc:
+                snapshot["dom_error"] = type(exc).__name__
+            cancel = getattr(self, "cancel_requested", None)
+            snapshot["cancel_requested"] = cancel.is_set() if cancel is not None else None
+        except OperationCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - diagnostics must not replace the player action.
+            snapshot = {"readable": None, "diagnostic_error": type(exc).__name__}
+        try:
+            self.debug("aws_episode_player_action", force=True,
+                       session_id=getattr(self, "session_id", None),
+                       advance_id=getattr(self, "_active_episode_audit_id", None), stage=stage,
+                       snapshot=snapshot, **details)
+        except OperationCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a failed audit must not replace the action.
+            self._last_aws_action_audit_error = type(exc).__name__
+
     def _playing_feature(self, page: Page) -> dict[str, Any] | None:
         """读到「正在播的正片」（长、未暂停、有画面且非静音）则返回其状态。"""
         state = self.provider.read_state(page)
         feature = self.provider.feature_state(state) if state is not None else None
-        if not feature or feature.get("paused") or feature.get("muted"):
-            return None
-        if (feature.get("dur") or 0) <= 300 or feature.get("size") == "0x0":
-            return None
-        return feature
+        if state is None or (self.provider.id == "aws" and "featurePlayer" not in state):
+            decision = "unreadable"
+        elif not feature:
+            decision = "no_feature"
+        elif (not isinstance(feature.get("paused"), bool)
+              or not isinstance(feature.get("muted"), bool)
+              or not isinstance(feature.get("size"), str)):
+            decision = "feature_state_unknown"
+        elif feature.get("paused"):
+            decision = "paused"
+        elif feature.get("muted"):
+            decision = "muted"
+        elif (feature.get("dur") or 0) <= 300:
+            decision = "duration_not_long"
+        elif feature.get("size") == "0x0":
+            decision = "invisible"
+        else:
+            decision = "playing"
+        self._audit_aws_player_action(page, "playing_check", state=state, decision=decision)
+        return feature if decision == "playing" else None
 
     def _pause_feature(self, page: Page) -> float | None:
         """暂停正片并返回暂停位置；确认失败抛 CommandError。"""
-        control = self._set_playback_state(page, False)
+        self._audit_aws_player_action(page, "before_pause")
+        try:
+            control = self._set_playback_state(page, False)
+        except PlaywrightError as exc:
+            self._audit_aws_player_action(page, "pause_error", error_type=type(exc).__name__)
+            raise
+        self._audit_aws_player_action(page, "pause_result", control={
+            key: control.get(key) for key in ("ok", "mechanism", "reason", "quiet_reason")})
         if not control.get("ok"):
             raise CommandError(
                 "pause_not_confirmed",
@@ -2954,14 +3144,69 @@ class PlaybackWorker:
         失败时把当时的状态带出去（旧写法只留一句 message，现场无法复盘）。
         """
         attempts: list[str] = []
-        for action, timeout_seconds in (
+        close_id = str(uuid4())
+        for number, (action, timeout_seconds) in enumerate((
                 ("escape", CLOSE_PLAYER_FIRST_ESCAPE_SECONDS),
-                ("click+escape", CLOSE_PLAYER_RETRY_TIMEOUT_SECONDS)):
+                ("click+escape", CLOSE_PLAYER_RETRY_TIMEOUT_SECONDS)), start=1):
+            evidence = {"close_id": close_id, "attempt": number}
             if action == "click+escape":
-                self._click_player_area(page)
-            page.keyboard.press("Escape")
+                self._audit_aws_player_action(page, "before_click", **evidence)
+                before_click = self._wait_player_closed(page, 0)
+                if before_click is not False:
+                    self._audit_aws_player_action(page, "before_click_check", closed=before_click, **evidence)
+                    if before_click:
+                        return
+                    raise CommandError(
+                        "player_not_closed", "The player state could not be read before clicking.",
+                        {"attempts": attempts, "close_failure_reason": "close_state_unreadable",
+                         **self._player_close_evidence(page)})
+                try:
+                    click = self._click_player_area(page)
+                except PlaywrightError as exc:
+                    self._audit_aws_player_action(page, "click_error", error_type=type(exc).__name__, **evidence)
+                    raise
+                self._audit_aws_player_action(page, "after_click", click=click, **evidence)
+                closed_after_click = self._wait_player_closed(page, 0)
+                self._audit_aws_player_action(page, "after_click_check", closed=closed_after_click, **evidence)
+                if closed_after_click is None:
+                    raise CommandError(
+                        "player_not_closed", "The player state could not be read after clicking.",
+                        {"attempts": [*attempts, "click"], "close_failure_reason": "close_state_unreadable",
+                         **self._player_close_evidence(page)})
+                if closed_after_click:
+                    return
+            self._audit_aws_player_action(page, "before_escape", **evidence)
+            before_escape = self._wait_player_closed(page, 0)
+            if before_escape is not False:
+                self._audit_aws_player_action(page, "before_escape_check", closed=before_escape, **evidence)
+                if before_escape:
+                    return
+                raise CommandError(
+                    "player_not_closed", "The player state could not be read before Escape.",
+                    {"attempts": attempts, "close_failure_reason": "close_state_unreadable",
+                     **self._player_close_evidence(page)})
+            try:
+                page.keyboard.press("Escape")
+            except PlaywrightError as exc:
+                self._audit_aws_player_action(page, "escape_error", error_type=type(exc).__name__, **evidence)
+                raise
+            self._audit_aws_player_action(page, "after_escape", **evidence)
             attempts.append(action)
-            if self._wait_player_closed(page, timeout_seconds):
+            started = time.monotonic()
+            try:
+                closed = self._wait_player_closed(page, timeout_seconds)
+            except PlaywrightError as exc:
+                self._audit_aws_player_action(page, "wait_error", error_type=type(exc).__name__, **evidence)
+                raise
+            self._audit_aws_player_action(page, "after_wait", closed=closed,
+                                          timeout_seconds=timeout_seconds,
+                                          elapsed_seconds=round(time.monotonic() - started, 3), **evidence)
+            if closed is None:
+                raise CommandError(
+                    "player_not_closed", "The player state could not be read after Escape.",
+                    {"attempts": attempts, "close_failure_reason": "close_state_unreadable",
+                     **self._player_close_evidence(page)})
+            if closed:
                 return
         raise CommandError(
             "player_not_closed", "The player overlay did not close after Escape.",
@@ -2984,39 +3229,60 @@ class PlaybackWorker:
             return {"code": exc.code, "message": str(exc), "details": exc.details}
         return None
 
-    def _wait_player_closed(self, page: Page, timeout_seconds: float) -> bool:
-        """轮询正片是否已从 DOM 消失；返回 False 表示到预算仍占着画面。"""
+    def _wait_player_closed(self, page: Page, timeout_seconds: float) -> bool | None:
+        """Return None if the last observation was unreadable, not a closed/open verdict."""
         waited = 0.0
         while True:
-            feature = self.provider.feature_state(self.provider.read_state(page))
-            if not feature or feature.get("size") == "0x0":
-                return True
+            state = self.provider.read_state(page)
+            closed = None
+            if isinstance(state, dict) and (self.provider.id != "aws" or "featurePlayer" in state):
+                feature = self.provider.feature_state(state)
+                if feature is None:
+                    return True
+                if isinstance(feature, dict) and isinstance(feature.get("size"), str):
+                    closed = feature["size"] == "0x0"
+                    if closed:
+                        return True
             if waited >= timeout_seconds:
-                return False
+                return closed
             page.wait_for_timeout(CLOSE_PLAYER_POLL_MS)
             waited += CLOSE_PLAYER_POLL_MS / 1000.0
 
-    def _click_player_area(self, page: Page) -> None:
-        """在画面中心做一次真实点击：这是把键盘焦点交给播放器覆盖层的实测手段。"""
+    def _click_player_area(self, page: Page) -> dict[str, Any]:
+        """在画面中心做一次真实点击，返回实际坐标与是否使用了默认视口。"""
         try:
             metrics = page.evaluate(VIEWPORT_JS) or {}
         except PlaywrightError:
             metrics = {}
-        width = metrics.get("w") if isinstance(metrics.get("w"), (int, float)) else 1600
-        height = metrics.get("h") if isinstance(metrics.get("h"), (int, float)) else 900
+        has_width = isinstance(metrics.get("w"), (int, float))
+        has_height = isinstance(metrics.get("h"), (int, float))
+        width = metrics["w"] if has_width else 1600
+        height = metrics["h"] if has_height else 900
         page.mouse.click(width / 2, height / 2)
+        return {"x": width / 2, "y": height / 2, "viewport_fallback": not (has_width and has_height)}
 
     def _player_close_evidence(self, page: Page) -> dict[str, Any]:
         """关播放器失败时的现场：正片读数 + DOM 焦点，供失败后复盘。"""
-        state = self.provider.read_state(page)
-        evidence: dict[str, Any] = {
-            "feature": self.provider.feature_state(state),
-            "url": safe_url(page.url),
-        }
+        evidence: dict[str, Any] = {}
+        try:
+            state = self.provider.read_state(page)
+            evidence["feature"] = self.provider.feature_state(state)
+        except OperationCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - preserve the original close failure.
+            evidence.update(feature=None, state_error=type(exc).__name__)
+        try:
+            evidence["url"] = self._debug_value(page.url, "url")
+        except OperationCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - preserve the original close failure.
+            evidence.update(url=None, url_error=type(exc).__name__)
         try:
             evidence["dom"] = page.evaluate(CLOSE_PLAYER_DOM_JS)
-        except PlaywrightError as exc:
-            evidence["dom"] = {"error": exc.__class__.__name__}
+        except OperationCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - preserve the original close failure.
+            evidence["dom"] = {"error": type(exc).__name__}
         return evidence
 
     def _episode_payload(self, landed: dict[str, Any]) -> dict[str, Any]:
@@ -3127,6 +3393,14 @@ class PlaybackWorker:
         detail_id = selection.get("detail_id")
         return f"/detail/{detail_id}" if detail_id else None
 
+    def _audit_episode_lifecycle(self, event: str, **data: Any) -> None:
+        try:
+            self.debug(event, force=True, **data)
+        except OperationCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - audit failure must not replace playback errors.
+            self._last_episode_lifecycle_audit_error = type(exc).__name__
+
     def _advance_episode(self, page: Page, *, pause_at_start: bool) -> dict[str, Any]:
         """片尾切集：页面动作交站点模块（Provider.episodes），这里只管状态机与事件。
 
@@ -3144,9 +3418,12 @@ class PlaybackWorker:
             )
         # 切集是监控拍/stop 内的后台动作，除事件外没有其它落点；不写调试日志的话，
         # 失败只能靠猜（实测 Carrie 一轮：debug 日志里完全看不到切集做到哪一步）。
-        self.debug("episode_advance_started", pause_at_start=pause_at_start,
+        advance_id = str(uuid4())
+        self._audit_episode_lifecycle("episode_advance_started", advance_id=advance_id,
+                   session_id=self.session_id, pause_at_start=pause_at_start,
                    previous_id=self.content_id, season_url=self.season_url,
                    detail_url=self.detail_url)
+        self._active_episode_audit_id = advance_id
         try:
             landed = adapter.advance(
                 page, self._episode_controls(), pause=pause_at_start,
@@ -3156,14 +3433,29 @@ class PlaybackWorker:
                 current_entry_url=getattr(self, "started_episode_entry_url", None),
             )
         except CommandError as exc:
-            self.debug("episode_advance_failed", code=exc.code, details=exc.details)
-            # 站点模块把页面上下文放进 details，这里原样带进人工事件。
-            # 「页面没有下一集」单发事件：宿主不必从 manual 的 reason 里二次判断。
+            self._audit_episode_lifecycle("episode_advance_failed", advance_id=advance_id,
+                       session_id=self.session_id, code=exc.code, details=exc.details)
+            # Reserved event keys must not turn a site failure into a second exception.
+            details = dict(exc.details)
+            conflicts = {key: details.pop(key) for key in
+                         ("reason", "provider", "episode", "event_name", "event", "name")
+                         if key in details}
+            if conflicts:
+                if "error_detail_conflicts" in details:
+                    conflicts["error_detail_conflicts"] = details.pop("error_detail_conflicts")
+                details["error_detail_conflicts"] = conflicts
             event_name = ("next_episode_missing" if exc.code == "no_next_episode"
                           else "manual_intervention_required")
-            self._manual_intervention(exc.code, event_name=event_name, **exc.details)
+            self._manual_intervention(exc.code, event_name=event_name, **details)
             raise
-        self.debug("episode_advance_landed", anchor=landed.get("anchor"),
+        except Exception as exc:  # noqa: BLE001 - record the boundary and propagate the original error.
+            self._audit_episode_lifecycle("episode_advance_aborted", advance_id=advance_id,
+                       session_id=self.session_id, error_type=type(exc).__name__)
+            raise
+        finally:
+            self._active_episode_audit_id = None
+        self._audit_episode_lifecycle("episode_advance_landed", advance_id=advance_id,
+                   session_id=self.session_id, anchor=landed.get("anchor"),
                    url=safe_url(page.url), mechanism=landed.get("mechanism"),
                    clicked=landed.get("clicked"), range=landed.get("range"),
                    inventory=landed.get("inventory"))
@@ -3408,6 +3700,109 @@ class PlaybackWorker:
         self.debug("content_change_unconfirmed", **evidence)
         self._manual_intervention("content_changed_unconfirmed", **evidence)
 
+    @staticmethod
+    def _ordinary_stop(params: Any, session_id: str | None) -> bool:
+        """Only identical, keep-open stops targeting the validated live session qualify."""
+        if (not isinstance(params, dict)
+                or not params.keys() <= {"session_id", "keep_browser_open"}
+                or params.get("keep_browser_open", True) is not True):
+            return False
+        requested = params.get("session_id")
+        return (isinstance(session_id, str) and bool(session_id)
+                and (requested is None or (isinstance(requested, str)
+                                            and requested in ("", session_id))))
+
+    def request_shutdown_cancellation(self) -> None:
+        """Keep shutdown cancellation active until the worker exits."""
+        lock = getattr(self, "_stop_coordination_lock", None)
+        if lock is None:
+            self._shutdown_requested = True
+            self.cancel_requested.set()
+            return
+        with lock:
+            self._shutdown_requested = True
+            self._cancel_generation += 1
+            self._mutation_generation += 1
+            if self._active_stop is not None:
+                self._active_stop["duplicates_allowed"] = False
+            self.cancel_requested.set()
+
+    def _enqueue_command(self, command: dict[str, Any],
+                         item: CommandEnvelope | StdioCommand) -> None:
+        """Order pre-cancellation and queue insertion together across both transports."""
+        method = command.get("method")
+        lock = getattr(self, "_stop_coordination_lock", None)
+        if lock is None:  # Compatibility with lightweight __new__ test workers.
+            if method in ("stop_monitor", "pause_playback", "close_browser", "shutdown"):
+                self.cancel_requested.set()
+            self.commands.put(item)
+            return
+        with lock:
+            active = self._active_stop
+            params = command.get("params", {})
+            controls = ("stop_monitor", "pause_playback", "close_browser", "shutdown")
+            valid = isinstance(params, dict)
+            if valid and method in controls and method != "shutdown":
+                requested = params.get("session_id")
+                valid = self.context is None or not requested or requested == self.session_id
+                if method == "stop_monitor":
+                    valid = valid and isinstance(params.get("keep_browser_open", True), bool)
+            duplicate = (valid and active is not None and active["duplicates_allowed"]
+                         and method == "stop_monitor"
+                         and self._ordinary_stop(params, active["session_id"]))
+            read_only = isinstance(method, str) and method in READ_ONLY_METHODS
+            if valid and not duplicate and not read_only:
+                self._mutation_generation += 1
+                if active is not None:
+                    # An intervening mutation may start a new lifecycle or close
+                    # the session before a later stop reaches the core thread.
+                    active["duplicates_allowed"] = False
+            if valid and not duplicate and method in controls:
+                self._cancel_generation += 1
+                self.cancel_requested.set()
+            if method in ("stop_monitor", "start_playback_monitor"):
+                item.cancel_generation = self._cancel_generation
+            if method == "stop_monitor":
+                item.mutation_generation = self._mutation_generation
+            self.commands.put(item)
+
+    @contextlib.contextmanager
+    def _track_stop(self, params: dict[str, Any]) -> Any:
+        """Publish a validated stop only for its execution, never across sessions."""
+        lock = getattr(self, "_stop_coordination_lock", None)
+        if lock is None:
+            yield None
+            return
+        marker = None
+        with lock:
+            executing = self._executing_stop
+            generation = self._cancel_generation if executing is None else executing[0]
+            if executing is not None and self._ordinary_stop(params, self.session_id):
+                marker = {"session_id": self.session_id,
+                          "duplicates_allowed": executing[1] == self._mutation_generation}
+                self._active_stop = marker
+        try:
+            yield generation
+        finally:
+            if marker is not None:
+                with lock:
+                    if self._active_stop is marker:
+                        self._active_stop = None
+
+    def _consume_stop_cancellation(self, generation: int | None) -> bool:
+        """Do not clear a newer pause/close/other stop just before preparation."""
+        lock = getattr(self, "_stop_coordination_lock", None)
+        if lock is None:
+            if getattr(self, "_shutdown_requested", False):
+                return False
+            self.cancel_requested.clear()
+            return True
+        with lock:
+            if self._shutdown_requested or generation != self._cancel_generation:
+                return False
+            self.cancel_requested.clear()
+            return True
+
     def stop_monitor(self, params: dict[str, Any]) -> dict[str, Any]:
         """停止监控生命周期：置 cancel_requested 并回 BROWSER_OPEN 态，已结束则保留 ENDED；
         keep_browser_open=False 时连浏览器一并关闭。返回是否此前确在监控中。
@@ -3424,32 +3819,36 @@ class PlaybackWorker:
         keep_browser_open = params.get("keep_browser_open", True)
         if not isinstance(keep_browser_open, bool):
             raise CommandError("invalid_keep_browser_open", "keep_browser_open must be a boolean.")
-        was_monitoring = self.monitoring or self.state in {
-            WorkerState.STARTING,
-            WorkerState.INTERRUPTED_WAITING,
-        }
-        self.cancel_requested.set()
-        self.monitoring = False
-        self.next_sample_at = None
-        self.stall_samples = 0
-        # 监控结束：控件浮层恢复可见（浏览器保持打开的人工阶段需要它）
-        self._set_overlay_hidden(self.page, False)
-        if self.state is not WorkerState.ENDED:
-            self.state = WorkerState.BROWSER_OPEN
-        self.debug("monitor_stopped", was_monitoring=was_monitoring,
-                   keep_browser_open=keep_browser_open)
-        self.event("monitor_stopped", was_monitoring=was_monitoring, keep_browser_open=keep_browser_open)
-        if not keep_browser_open:
-            self._close_browser(reason="stop_monitor_requested_close", emit_event=True)
-        elif (self._handles_episode_flow()
-              and self._episode_state().needs_advance()
-              and self._episode_state().blocked_error() is None):
-            # 本次 stop 的取消标记已消费：切集期间再来 stop/close 会重新置位并取消，
-            # 剩下的交给下一次 monitor/start 的 _take_episode_flow（既有的兑底不变）。
-            page = self.page if self.page is not None and not self.page.is_closed() \
-                else (self.context.pages[0] if self.context.pages else None)
-            if page is not None:
-                self.cancel_requested.clear()
+        with self._track_stop(params) as generation:
+            was_monitoring = self.monitoring or self.state in {
+                WorkerState.STARTING,
+                WorkerState.INTERRUPTED_WAITING,
+            }
+            # Consume only this stop's pre-cancellation; a newer tracked request must remain visible.
+            page = None
+            prepare = False
+            if (keep_browser_open and self._handles_episode_flow()
+                    and self._episode_state().needs_advance()
+                    and self._episode_state().blocked_error() is None):
+                page = self.page if self.page is not None and not self.page.is_closed() \
+                    else (self.context.pages[0] if self.context.pages else None)
+                if page is not None:
+                    prepare = self._consume_stop_cancellation(generation)
+            if not prepare:
+                self.cancel_requested.set()
+            self.monitoring = False
+            self.next_sample_at = None
+            self.stall_samples = 0
+            # 监控结束：控件浮层恢复可见（浏览器保持打开的人工阶段需要它）
+            self._set_overlay_hidden(self.page, False)
+            if self.state is not WorkerState.ENDED:
+                self.state = WorkerState.BROWSER_OPEN
+            self.debug("monitor_stopped", was_monitoring=was_monitoring,
+                       keep_browser_open=keep_browser_open)
+            self.event("monitor_stopped", was_monitoring=was_monitoring, keep_browser_open=keep_browser_open)
+            if not keep_browser_open:
+                self._close_browser(reason="stop_monitor_requested_close", emit_event=True)
+            elif prepare and not self.cancel_requested.is_set():
                 try:
                     self._advance_episode(page, pause_at_start=True)
                 except OperationCancelled:
@@ -3461,8 +3860,8 @@ class PlaybackWorker:
                 except PlaywrightError as exc:
                     self._episode_state().note_blocked(
                         "inventory_unreadable", {"error": exc.__class__.__name__})
-        return {**self._browser_data(), "was_monitoring": was_monitoring,
-                "keep_browser_open": keep_browser_open}
+            return {**self._browser_data(), "was_monitoring": was_monitoring,
+                    "keep_browser_open": keep_browser_open}
 
     def close_browser(self, params: dict[str, Any]) -> dict[str, Any]:
         """校验 session_id 后关闭浏览器会话并发出 browser_closed 事件。"""
@@ -3533,17 +3932,20 @@ class PlaybackWorker:
                 error=CommandError("worker_error", exc.__class__.__name__),
             )
 
-    def dispatch(self, command: dict[str, Any]) -> None:
+    def dispatch(self, command: dict[str, Any], *, queued: StdioCommand | None = None) -> None:
         """JSON Lines adapter: process then publish its response on stdout.
 
         stdin 适配器：处理命令并把结果以一行 JSON 写到 stdout 协议通道；命令审计
         把来源计为 ``stdio``（与 HTTP 适配器的 ``client`` 区分开）。
         """
-        self.emit(self._execute_command(command, queued_at=None, client="stdio",
-                                        state_before=getattr(self, "state", None)))
+        self.emit(self._execute_command(
+            command, queued_at=None, client="stdio", state_before=getattr(self, "state", None),
+            cancel_generation=None if queued is None else queued.cancel_generation,
+            mutation_generation=None if queued is None else queued.mutation_generation))
 
     def submit(self, command: dict[str, Any], timeout_seconds: float,
-               *, client: str | None = None) -> dict[str, Any]:
+               *, client: str | None = None,
+               on_result: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
         """HTTP adapter: queue work and wait without touching Playwright from its request thread.
 
         HTTP 适配器：runtime 未就绪直接返回 worker_not_ready；stop_monitor 预先
@@ -3552,7 +3954,8 @@ class PlaybackWorker:
 
         入队时刻、来源与入队前状态随信封带去核心线程，命令审计靠它们说清
         「stop 是何时到的、前面压着哪条命令」。超时那一条在这里就地记（命令
-        还没被执行，核心线程无权替它写）。
+        还没被执行，核心线程无权替它写）。``on_result`` 是超时之后真实结果的
+        出口（对账方靠它把请求从 "执行中" 转成 "已完成"），正常路径也会调一次。
         """
         if not self.runtime_ready.is_set():
             return self._result_payload(
@@ -3560,15 +3963,17 @@ class PlaybackWorker:
                 ok=False,
                 error=CommandError("worker_not_ready", "Playwright runtime has not started."),
             )
-        if command.get("method") in ("stop_monitor", "pause_playback"):
-            self.cancel_requested.set()
+        # Admission and later validation must see the same stop parameters even
+        # if a Python caller retains and mutates its input while waiting.
+        if command.get("method") == "stop_monitor":
+            command = copy.deepcopy(command)
         reply: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=1)
         envelope = CommandEnvelope(
             command=command, reply=reply, queued_at=time.monotonic(), client=client,
             state_before=_state_name(getattr(self, "state", None)),
-            queued_behind=self.commands.qsize(),
+            queued_behind=self.commands.qsize(), on_result=on_result,
         )
-        self.commands.put(envelope)
+        self._enqueue_command(command, envelope)
         try:
             return reply.get(timeout=timeout_seconds)
         except queue.Empty:
@@ -3579,7 +3984,8 @@ class PlaybackWorker:
                                 queued_at=envelope.queued_at, started_at=None,
                                 queued_behind=envelope.queued_behind, client=client,
                                 state_before=envelope.state_before,
-                                state_after=getattr(self, "state", None), timed_out=True)
+                                state_after=getattr(self, "state", None), timed_out=True,
+                                request_id=command.get("request_id"))
             return self._result_payload(
                 command.get("request_id"),
                 ok=False,
@@ -3591,7 +3997,8 @@ class PlaybackWorker:
         return self._execute_command(
             envelope.command, queued_at=envelope.queued_at, client=envelope.client,
             state_before=envelope.state_before, queued_behind=envelope.queued_behind,
-            timed_out=envelope.timed_out,
+            timed_out=envelope.timed_out, cancel_generation=envelope.cancel_generation,
+            mutation_generation=envelope.mutation_generation,
         )
 
     def _audit_window(self, key: tuple[Any, ...], window_seconds: float = 1.0) -> int | None:
@@ -3614,10 +4021,24 @@ class PlaybackWorker:
 
     def _execute_command(self, command: dict[str, Any], *, queued_at: float | None,
                          client: str | None, state_before: Any,
-                         queued_behind: int = 0, timed_out: bool = False) -> dict[str, Any]:
+                         queued_behind: int = 0, timed_out: bool = False,
+                         cancel_generation: int | None = None,
+                         mutation_generation: int | None = None) -> dict[str, Any]:
         """执行一条命令并写命令审计：改状态的命令成功也记，只读轮询只在失败时记。"""
         started_at = time.monotonic()
-        result = self.process_command(command)
+        previous_stop = getattr(self, "_executing_stop", None)
+        previous_start = getattr(self, "_executing_start_generation", None)
+        self._executing_stop = ((cancel_generation, mutation_generation)
+                                if command.get("method") == "stop_monitor"
+                                and cancel_generation is not None and mutation_generation is not None
+                                else None)
+        self._executing_start_generation = (cancel_generation
+                                            if command.get("method") == "start_playback_monitor" else None)
+        try:
+            result = self.process_command(command)
+        finally:
+            self._executing_stop = previous_stop
+            self._executing_start_generation = previous_start
         self._publish_browser_state()
         method = command.get("method")
         ok = bool(result.get("ok"))
@@ -3634,9 +4055,11 @@ class PlaybackWorker:
                             queued_at=queued_at, started_at=started_at,
                             queued_behind=queued_behind, client=client,
                             state_before=state_before, state_after=getattr(self, "state", None),
-                            timed_out=timed_out, suppressed=suppressed)
+                            timed_out=timed_out, suppressed=suppressed,
+                            request_id=command.get("request_id"))
         if not ok:
             self.record_fault("command_failed", method=method, client=client,
+                              request_id=command.get("request_id"),
                               error=error.get("code"), message=error.get("message"),
                               details=error.get("details"), timed_out=timed_out,
                               suppressed=suppressed, state_before=_state_name(state_before))
@@ -3676,9 +4099,10 @@ class PlaybackWorker:
             except json.JSONDecodeError:
                 self.commands.put({"_invalid_json": True})
                 continue
-            if isinstance(command, dict) and command.get("method") in ("stop_monitor", "pause_playback"):
-                self.cancel_requested.set()
-            self.commands.put(command if isinstance(command, dict) else {"_invalid_json": True})
+            if isinstance(command, dict):
+                self._enqueue_command(command, StdioCommand(command))
+            else:
+                self.commands.put({"_invalid_json": True})
         self.commands.put(None)
 
     def _install_thread_excepthook(self) -> None:
@@ -3768,7 +4192,17 @@ class PlaybackWorker:
                     self.running = False
                     continue
                 if isinstance(command, CommandEnvelope):
-                    command.reply.put(self._execute_envelope(command))
+                    result = self._execute_envelope(command)
+                    command.reply.put(result)
+                    if command.on_result is not None:
+                        try:
+                            command.on_result(result)
+                        except Exception as exc:  # noqa: BLE001 - 回写失败不能影响后续命令
+                            self.debug("envelope_result_callback_failed", force=True,
+                                       error=type(exc).__name__)
+                    continue
+                if isinstance(command, StdioCommand):
+                    self.dispatch(command.command, queued=command)
                     continue
                 if command.get("_invalid_json"):
                     self.emit(
