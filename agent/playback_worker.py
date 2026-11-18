@@ -211,6 +211,13 @@ SEEK_LANDING_TOLERANCE_SECONDS = 5.0
 # （实测 resume 报 ok 后 19 个采样全部 paused=true）；有界补推，耗尽后交给原有的
 # playback_did_not_advance 错误，而不是无限等人工。
 STARTUP_RESUME_ATTEMPTS = 2
+# 人工站点（auto_play=False）的起播决策等待预算：宿主常在人刚点播放、<video> 还没
+# 挂载时就调 monitor/start（实测 2026-11-17 14:40：open_browser 后 15 秒、页面已在
+# /watch/<id>，单帧快照读到 feature_player=null → 1.5 秒即 manual_selection_required，
+# 而 Netflix 的 <video> 实测要 ~20.6s 才挂载）。宿主 monitor/start 读超时是 15s，
+# 10s 等待 + 命令自身开销仍在预算内。
+MANUAL_PLAY_WAIT_SECONDS = 10.0
+MANUAL_PLAY_POLL_MS = 1000
 RECOVERY_RETRY_DELAYS_SECONDS = (5, 10, 20)
 WINDOW_METRICS_JS = """() => ({innerHeight: window.innerHeight, documentFullscreen: Boolean(document.fullscreenElement)})"""
 # 监控中发现全屏掉了以后，每个 tick 最多补按几次 F11。超出就不再尝试：人工主动退出
@@ -1500,6 +1507,53 @@ class PlaybackWorker:
              "observed_pages": list(dict.fromkeys(observed_pages))},
         )
 
+    def _decide_manual_play_action(self, page: Page,
+                                   initial: dict[str, Any]) -> dict[str, Any]:
+        """人工站点（auto_play=False）的起播决策：有界等待人工播放真正开始。
+
+        单帧快照会把「人已点播放但 <video> 还没挂载」误判成「什么都没播」（实测
+        2026-11-17 14:40：open_browser 后 15 秒、页面已在 /watch/<id>，Agent 读到
+        feature_player=null，1.5 秒即 manual_selection_required；Netflix 的 <video>
+        实测要 ~20.6s 才挂载）。每轮重读快照：挂载且在播 → 确认；挂载但暂停 →
+        机械解锁（与 auto 路径同一分支）；预算耗尽才报 manual_selection_required
+        （带 waited_seconds 证据）。
+        """
+        provider = self.provider
+        started_at = time.monotonic()
+        snapshot = initial
+        while True:
+            feature = provider.feature_state(snapshot)
+            visible_player = feature is not None and feature.get("size") != "0x0"
+            if visible_player and feature.get("paused"):
+                control = self._set_playback_state(page, True)
+                if not control["ok"]:
+                    self.state = WorkerState.BROWSER_OPEN
+                    raise CommandError(
+                        "resume_paused_failed",
+                        "The feature player stayed paused after the resume attempt.",
+                        {"provider": provider.id, "feature_player": feature},
+                    )
+                return {"action": "resume_paused_playback", "control": control}
+            if feature and not feature.get("paused") and (feature.get("t") or 0) > 0:
+                return {"action": "confirm_human_playback"}
+            if time.monotonic() - started_at >= MANUAL_PLAY_WAIT_SECONDS:
+                break
+            page.wait_for_timeout(MANUAL_PLAY_POLL_MS)
+            refreshed = provider.read_state(page)
+            if refreshed is not None:
+                snapshot = refreshed
+        self.state = WorkerState.BROWSER_OPEN
+        episode_prepared = self._handles_episode_flow() and self._episode_state().prepared
+        raise CommandError(
+            provider.no_trigger_error,
+            f"{provider.label} did not confirm feature playback is advancing. "
+            f"Press play in the browser if nothing is playing, then start the monitor again.",
+            {"provider": provider.id, "status": snapshot.get("status"),
+             "auto_play": provider.auto_play, "episode_prepared": episode_prepared,
+             "feature_player": provider.feature_state(snapshot),
+             "waited_seconds": round(time.monotonic() - started_at, 2)},
+        )
+
     def _decide_play_action(self, page: Page, initial: dict[str, Any]) -> dict[str, Any]:
         """选择本轮起播动作并执行前置页面动作；失败抛 CommandError 并复位状态。
 
@@ -1508,6 +1562,8 @@ class PlaybackWorker:
         正片不存在时绝不走机械解锁——那一下会落到详情页的 hero 预告上。
         """
         provider = self.provider
+        if not provider.auto_play:
+            return self._decide_manual_play_action(page, initial)
         feature = provider.feature_state(initial)
         # 播放器没真正打开的暂停元素不算「宿主留下的暂停态」：Prime 详情页在点播放前就
         # 挂着一个 0x0、paused=true 的正片元素（dur 与正片一致），对它解除暂停只会起
@@ -1592,6 +1648,13 @@ class PlaybackWorker:
         if start_mode not in ("resume", "from_start"):
             raise CommandError(
                 "invalid_start_mode", "start_mode must be resume or from_start."
+            )
+        hold_paused = params.get("hold_paused", False)
+        if not isinstance(hold_paused, bool):
+            raise CommandError("invalid_hold_paused", "hold_paused must be a boolean.")
+        if hold_paused and start_mode != "from_start":
+            raise CommandError(
+                "invalid_hold_paused", "hold_paused requires start_mode=from_start."
             )
         # fullscreen 省略 = 继承会话意图（POST /v1/sessions 传过 true，或上一轮 monitor/start
         # 传过）。恢复链路（recovery_agent 只传 start_mode）因此不会把全屏弄丢。
@@ -1704,6 +1767,9 @@ class PlaybackWorker:
             self._ensure_fullscreen(page)
         self.page = page
         self._attach_network_observers(page)
+        # 起播/恢复前就开启抑制：resume 模式的播放转换也会唤出控件条 ~2.2s，
+        # 而那时录制已经在进行（宿主的起录先于 monitor/start）。
+        self._set_overlay_hidden(page, True)
         selected_detail_url = safe_url(page.url)
         self.state = WorkerState.STARTING
         self._publish_browser_state()
@@ -1784,24 +1850,33 @@ class PlaybackWorker:
         try:
             started = self._wait_for_advance(page, page_only=page_only)
             if start_mode == "from_start":
+                # 抑制必须先于 seek：拖动/点按钮本身会唤出控件，而 hold 模式下录制
+                # 就发生在暂停帧上——晚一步注入就会把控件条录进片头。
+                self._set_overlay_hidden(page, True)
                 # 暂停在 seek 之前：播放态拖动位置会接着走，落点读数只能靠容差吸收漂移
                 seek_result, pause_state = self._seek_to_start(page, started)
                 # 落点时间窗从机制返回（= 松开进度条 / 点完按钮）那一刻算起
                 settle = self._settle_after_seek(page, seek_result,
                                                  seeked_at=time.monotonic(),
-                                                 pause_state=pause_state)
+                                                 pause_state=pause_state,
+                                                 hold_paused=hold_paused)
                 self.last_position = settle["after_seek_position"]
                 self.last_advance_at = time.monotonic()
                 self.stall_samples = 0
                 # best_position 只抬不降（见 PlaybackRecord）；seek 回开头后必须显式
                 # 压下去，否则门控站点会拿旧高位当门槛假报停滞
                 self.record.best_position = settle["after_seek_position"]
-                expected_duration = provider.duration_of(provider.feature_state(started) or {})
-                # Disney+ 是 MSE 流，duration 永远为 None；拿不到时长就不拿它当门槛
-                # （否则 matches_duration 恒为假，seek 完成后又报 playback_did_not_advance）
-                minimum_duration = expected_duration * 0.5 if expected_duration else None
-                started = self._wait_for_advance(page, minimum_duration=minimum_duration,
-                                                 page_only=page_only)
+                if hold_paused:
+                    # hold：落 0 后保持暂停等宿主起录（resume_playback 放行），
+                    # 暂停态位置不推进，起播复查只会在恢复后通过心跳完成
+                    started = settle["after_seek"]
+                else:
+                    expected_duration = provider.duration_of(provider.feature_state(started) or {})
+                    # Disney+ 是 MSE 流，duration 永远为 None；拿不到时长就不拿它当门槛
+                    # （否则 matches_duration 恒为假，seek 完成后又报 playback_did_not_advance）
+                    minimum_duration = expected_duration * 0.5 if expected_duration else None
+                    started = self._wait_for_advance(page, minimum_duration=minimum_duration,
+                                                     page_only=page_only)
                 action = {**action, "start_mode": start_mode,
                           "seek_to_start": {"mechanism": settle["mechanism"],
                                             "seek_mechanism_failed": settle["seek_mechanism_failed"],
@@ -1822,6 +1897,7 @@ class PlaybackWorker:
                                             "resumed_controls_fade_seconds": settle["resumed_controls_fade_seconds"]}}
             else:
                 action = {**action, "start_mode": start_mode}
+            action = {**action, "hold_paused": hold_paused}
             if fullscreen:
                 fullscreen_result = self._ensure_fullscreen(page)
                 if not fullscreen_result.get("already"):
@@ -1867,7 +1943,7 @@ class PlaybackWorker:
         self.record.vod = self._baseline_vod(page, selection)
         self.last_advance_at = time.monotonic()
         self.stall_samples = 0
-        self.last_observed_status = "playing"
+        self.last_observed_status = "paused" if hold_paused else "playing"
         if self._handles_episode_flow():
             self._episode_state().note_started()
         self.recovery_history = [{"at": utc_now(), "result": "started", **action}]
@@ -1926,7 +2002,8 @@ class PlaybackWorker:
 
     def _settle_after_seek(self, page: Page, seek_result: dict[str, Any], *,
                            seeked_at: float | None = None,
-                           pause_state: dict[str, Any] | None = None) -> dict[str, Any]:
+                           pause_state: dict[str, Any] | None = None,
+                           hold_paused: bool = False) -> dict[str, Any]:
         """回到开头后的收敛序列：读落点 → 等进度栏消退 → 恢复播放 → 再等一次消退。
 
         暂停由调用方（``_seek_to_start``）在 **seek 之前**做，这里的 ``pause_state`` 就是那一次
@@ -2013,19 +2090,24 @@ class PlaybackWorker:
         if not controls_hidden:
             self.log(f"playback controls did not fade within "
                      f"{CONTROLS_FADE_TIMEOUT_SECONDS}s; resuming playback anyway")
-        resume_state = self._set_seek_playback_state(page, True)
-        if self.provider.id == "netflix" and not resume_state.get("ok"):
-            raise CommandError("seek_resume_failed", "Could not resume playback after seeking.",
-                               {"resume_state": resume_state, "after_seek_position": after_seek_position})
-        # 恢复本身就是最后一次状态变更：Netflix 实测「暂停→播放」的转换必然唤出进度条
-        # （~2.2s 后自消，与输入方式无关，tools/probe_netflix_silent_resume.py 矩阵 m1-m12），
-        # 所以恢复之后必须再等一次消退；其他站不唤出时这次等待瞬时返回（首拍即不可见）。
-        resumed_fade_started_at = time.monotonic()
-        resumed_controls_hidden = self.provider.wait_controls_hidden(page)
-        resumed_controls_fade_seconds = round(time.monotonic() - resumed_fade_started_at, 2)
-        if not resumed_controls_hidden:
-            self.log("playback controls did not fade after resuming within "
-                     f"{CONTROLS_FADE_TIMEOUT_SECONDS}s; continuing anyway")
+        if hold_paused:
+            resume_state = {"ok": False, "mechanism": "hold_paused"}
+            resumed_controls_hidden = None
+            resumed_controls_fade_seconds = None
+        else:
+            resume_state = self._set_seek_playback_state(page, True)
+            if self.provider.id == "netflix" and not resume_state.get("ok"):
+                raise CommandError("seek_resume_failed", "Could not resume playback after seeking.",
+                                   {"resume_state": resume_state, "after_seek_position": after_seek_position})
+            # 恢复本身就是最后一次状态变更：Netflix 实测「暂停→播放」的转换必然唤出进度条
+            # （~2.2s 后自消，与输入方式无关，tools/probe_netflix_silent_resume.py 矩阵 m1-m12），
+            # 所以恢复之后必须再等一次消退；其他站不唤出时这次等待瞬时返回（首拍即不可见）。
+            resumed_fade_started_at = time.monotonic()
+            resumed_controls_hidden = self.provider.wait_controls_hidden(page)
+            resumed_controls_fade_seconds = round(time.monotonic() - resumed_fade_started_at, 2)
+            if not resumed_controls_hidden:
+                self.log("playback controls did not fade after resuming within "
+                         f"{CONTROLS_FADE_TIMEOUT_SECONDS}s; continuing anyway")
         return {"after_seek": after_seek, "after_seek_position": after_seek_position,
                 # 机制名：没拖成但落点达标时由调用方按 already_at_start 记账
                 "mechanism": "already_at_start" if already_at_start
@@ -2049,7 +2131,8 @@ class PlaybackWorker:
                 "resume_mechanism": resume_state["mechanism"],
                 "resume_fallback_reason": resume_state.get("quiet_reason"),
                 "resumed_controls_hidden": resumed_controls_hidden,
-                "resumed_controls_fade_seconds": resumed_controls_fade_seconds}
+                "resumed_controls_fade_seconds": resumed_controls_fade_seconds,
+                "hold_paused": hold_paused}
 
     def _set_seek_playback_state(self, page: Page, want_playing: bool) -> dict[str, Any]:
         if self.provider.id == "netflix":
@@ -3009,6 +3092,71 @@ class PlaybackWorker:
             "monitor_stopped": monitor_stopped,
         }
 
+    def resume_playback(self, params: dict[str, Any]) -> dict[str, Any]:
+        """恢复被 hold 在开头的正片（宿主录制器就绪后的放行动作）。
+
+        只在监控生命周期内有效：``monitor/start start_mode=from_start, hold_paused=true``
+        落 0 后保持暂停，宿主起录完成后调本命令恢复播放。hold 期间是合法暂停，
+        恢复时复位暂停时钟与停滞基线，避免残留成 ``paused_too_long``/停滞误报。
+        读不到正片不按键直接报错；恢复后等一次控件消退（恢复必唤出进度条）。
+        """
+        self._require_context()
+        requested_session = params.get("session_id")
+        if requested_session and requested_session != self.session_id:
+            raise CommandError("unknown_session", "session_id does not match the active browser session.")
+        if not self.monitoring:
+            raise CommandError(
+                "monitor_not_running",
+                "Playback monitoring is not running; resume_playback releases a held start.",
+            )
+        page = self.page
+        if page is None or page.is_closed():
+            raise CommandError("page_not_available", "No active browser page is available.")
+        provider = self.provider
+        before = provider.read_state(page)
+        before_feature = provider.feature_state(before) if before is not None else None
+        if before_feature is None:
+            raise CommandError(
+                "feature_player_missing",
+                f"No feature player to resume on the {provider.label} page.",
+                {"provider": provider.id, "status": (before or {}).get("status")},
+            )
+        before_paused = bool(before_feature.get("paused"))
+        # hold 期间到放行可能隔保护多秒：重新注入一次（幂等），页重挂也不会漏
+        self._set_overlay_hidden(page, True)
+        resume_state = self._set_seek_playback_state(page, True)
+        if not resume_state["ok"]:
+            raise CommandError(
+                "resume_not_confirmed",
+                "The feature player did not confirm playing after the resume action.",
+                {"before_paused": before_paused, "mechanism": resume_state["mechanism"]},
+            )
+        resumed_fade_started_at = time.monotonic()
+        resumed_controls_hidden = provider.wait_controls_hidden(page)
+        resumed_controls_fade_seconds = round(time.monotonic() - resumed_fade_started_at, 2)
+        after = provider.read_state(page)
+        position_seconds = provider.time_of(after)
+        self.record.paused_since = None
+        self.paused_head_samples = 0
+        self.paused_notice_minute = 0
+        self.last_advance_at = time.monotonic()
+        self.stall_samples = 0
+        self.last_observed_status = "playing"
+        self.event("playback_resumed_by_host", before_paused=before_paused,
+                   position_seconds=position_seconds,
+                   mechanism=resume_state["mechanism"],
+                   resumed_controls_hidden=resumed_controls_hidden,
+                   resumed_controls_fade_seconds=resumed_controls_fade_seconds)
+        return {
+            **self._browser_data(),
+            "resumed": True,
+            "before_paused": before_paused,
+            "mechanism": resume_state["mechanism"],
+            "position_seconds": position_seconds,
+            "resumed_controls_hidden": resumed_controls_hidden,
+            "resumed_controls_fade_seconds": resumed_controls_fade_seconds,
+        }
+
     # ---- 单集连续：片尾内部切集的识别、推导与执行（站点动作在 Provider.episodes） ----
 
     def _manual_intervention(self, reason: str, *,
@@ -3907,6 +4055,7 @@ class PlaybackWorker:
                 "seek_to_start": lambda: self.seek_to_start(params),
                 "set_fullscreen": lambda: self.set_fullscreen(params),
                 "pause_playback": lambda: self.pause_playback(params),
+                "resume_playback": lambda: self.resume_playback(params),
                 "stop_monitor": lambda: self.stop_monitor(params),
                 "close_browser": lambda: self.close_browser(params),
                 "shutdown": self._shutdown_command,

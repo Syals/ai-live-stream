@@ -615,6 +615,35 @@ NETFLIX_PLAYER_SEEK_JS = r"""([seconds]) => {
   return out;
 }"""
 
+# 播放器对象上的 ``play()``：与 NETFLIX_PLAYER_SEEK_JS 同一对象、同一解析链。
+# 用途：元素级 ``video.play()`` 不更新站点状态机、会被控制器压回暂停时
+# （2026-11-17 实机两次 422，providers._netflix_player_play），走站点自己的状态机恢复。
+NETFLIX_PLAYER_PLAY_JS = r"""() => {
+  const out = {found: false, called: false, reason: null};
+  try {
+    const app = window.netflix && window.netflix.appContext;
+    if (!app) return {...out, reason: 'no_netflix_app_context'};
+    const playerApp = app.state && app.state.playerApp;
+    const api = playerApp && typeof playerApp.getAPI === 'function' ? playerApp.getAPI() : null;
+    const videoPlayer = api && api.videoPlayer;
+    if (!videoPlayer) return {...out, reason: 'no_video_player_api'};
+    const ids = typeof videoPlayer.getAllPlayerSessionIds === 'function'
+      ? videoPlayer.getAllPlayerSessionIds() : [];
+    out.sessionIds = ids;
+    if (!ids.length) return {...out, reason: 'no_player_session'};
+    const player = videoPlayer.getVideoPlayerBySessionId(ids[0]);
+    if (!player || typeof player.play !== 'function') {
+      return {...out, reason: 'player_has_no_play'};
+    }
+    out.found = true;
+    player.play();
+    out.called = true;
+  } catch (e) {
+    out.reason = String((e && e.name) || e);
+  }
+  return out;
+}"""
+
 # 首选路径：站点播放器对象上的 ``seek(0)``（实测存在、单位秒、落点 ≈0）。
 # 轮询 500ms × 12 次 = 6 秒；实测跳变后位置要过几秒才变，调完立即读是旧值。
 NETFLIX_PLAYER_SEEK_POLL_MS = 500
@@ -627,6 +656,10 @@ NETFLIX_PLAYER_SEEK_MAX_CALLS = 2
 # 位置降到该值以下才算「提交的 seek 真的应用了」（实测旧值 213 秒 → 落点 5.8 秒）
 NETFLIX_APPLIED_SECONDS = 30.0
 NETFLIX_APPLY_ATTEMPTS = 30
+# 元素 play() 恢复被站点控制器压回后，调播放器对象 play() 的确认预算：
+# 与 QUIET_CONTROL_TIMEOUT_SECONDS 同粒度（成功案例元素路径 2.75s 贴线，
+# 站点自己的接口不需要缓冲以外的时间）
+NETFLIX_PLAYER_PLAY_CONFIRM_SECONDS = 3.0
 NETFLIX_RESUME_ATTEMPTS = 12
 # ArrowLeft 后等落点变化：实测按完 400ms 读到的仍是旧值，连按 5 次位置一直停在 5.81 秒
 NETFLIX_ARROW_WAIT_ATTEMPTS = 12
@@ -1114,6 +1147,43 @@ def _netflix_seek_to_start(page: Any, snapshot: dict[str, Any] | None) -> dict[s
             "player_seek": api, "baseline": baseline, "position": api.get("position")}
 
 
+def _netflix_player_play(page: Any) -> dict[str, Any]:
+    """调站点播放器对象自己的 ``play()`` 恢复播放，并轮询确认站点真的跟了。
+
+    背景（2026-11-17 实机，Downloads/look 两次 422 ``start_from_beginning_failed``）：
+    元素级 ``video.play()`` 不更新站点的播放器状态机，控制器会在几秒内把
+    ``paused`` 重新压回元素（quiet 恢复报 ``provider_did_not_follow``），而暂停态下
+    ``player.seek(0)`` 又不被处理，整个回开头就失败。播放器对象的 ``play()`` 走站点
+    自己的状态机（该对象实测有 play/pause/seek，shots/netflix-player-seek.json），
+    不引入任何原生输入。确认读数用 ``_feature_paused``，与 quiet 路径同一判据。
+    """
+    result: dict[str, Any] = {"ok": False, "mechanism": "player_api", "reason": None}
+    try:
+        call = page.main_frame.evaluate(NETFLIX_PLAYER_PLAY_JS)
+    except (PlaywrightError, AttributeError) as exc:
+        result["reason"] = f"evaluate_failed:{exc.__class__.__name__}"
+        return result
+    result["call"] = call
+    if not call.get("called"):
+        result["reason"] = str(call.get("reason") or "player_play_unavailable")
+        return result
+    waited = 0.0
+    while True:
+        paused = _feature_paused(page)
+        if paused is None:
+            result["reason"] = "feature_unreadable"
+            return result
+        if not paused:
+            result.update({"ok": True, "seconds": round(waited, 2)})
+            return result
+        if waited >= NETFLIX_PLAYER_PLAY_CONFIRM_SECONDS:
+            result["reason"] = "provider_did_not_follow"
+            result["paused"] = paused
+            return result
+        page.wait_for_timeout(QUIET_CONTROL_POLL_MS)
+        waited += QUIET_CONTROL_POLL_MS / 1000.0
+
+
 def _netflix_player_seek_start(page: Any, sample_time: Any) -> dict[str, Any]:
     """调 ``player.seek(0)`` 并轮询落点；未到位时最多补一次调用、必要时先恢复播放。
 
@@ -1151,8 +1221,16 @@ def _netflix_player_seek_start(page: Any, sample_time: Any) -> dict[str, Any]:
             result["resume_state"] = control
             result["resumed"] = bool(control.get("ok"))
             if not control.get("ok"):
-                result["reason"] = "seek_resume_failed"
-                return result
+                # 元素 play() 被站点控制器压回（provider_did_not_follow）时，改调
+                # 站点播放器对象自己的 play() —— 与 seek 同一状态机，仍然零原生输入；
+                # 其他失败原因（读不到正片/导航中）维持快速失败。
+                if control.get("reason") == "provider_did_not_follow":
+                    play = _netflix_player_play(page)
+                    result["resume_fallback"] = play
+                    result["resumed"] = bool(play.get("ok"))
+                if not result["resumed"]:
+                    result["reason"] = "seek_resume_failed"
+                    return result
             continue
         page.wait_for_timeout(NETFLIX_PLAYER_SEEK_POLL_MS)
     return result

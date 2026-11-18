@@ -707,6 +707,15 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
                 )
             )
             return
+        if len(segments) == 4 and segments[:2] == ["v1", "sessions"] and segments[3] == "resume":
+            session_id = segments[2]
+            self._send_core_response(
+                self._core_command(
+                    "resume_playback", {**body, "session_id": session_id}, timeout_seconds=20,
+                    request_id=request_id
+                )
+            )
+            return
         if len(segments) == 4 and segments[:2] == ["v1", "sessions"] \
                 and segments[3] == "seek-to-start":
             # 拖动/重播需要按住鼠标多步移动，超时预算比控制命令宽；默认还要再等
