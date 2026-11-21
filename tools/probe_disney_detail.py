@@ -33,7 +33,7 @@ from playwright.sync_api import sync_playwright
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent"))
 
 from media_probe import identify, read_player
-from providers import get_provider, safe_probe
+from providers import get_provider
 from pv_browser import launch
 from pv_page import shot
 from pv_seek import find_scrubber
@@ -124,14 +124,10 @@ def main() -> int:
             for candidate in scrubber["candidates"][:8]:
                 print(f"    candidate {candidate}")
 
-            # Disney+ 会把播放器对象挂在 <video> 上方的 React fiber 上（站点内部 API）
-            probe = safe_probe(page)
-            print(f"[INFO] player_api_probe={json.dumps(probe, ensure_ascii=False)}")
-            if probe and probe.get("found"):
-                print("[INFO] 站点内部播放器对象存在：seek 机制可在拿不到轨道时退回它"
-                      "（真实内容时间 = timeline.info.playheadPositionMs）")
-            else:
-                print("[WARN] 探针没找到播放器对象：此时 seek 只能依赖原生进度条定位")
+            # 旧 React fiber 播放器探针已随 2026-11-15 播放器换代（pbx）退役：控制面
+            # 搬出了 React（<video> 上没有 fiber、整树无控制对象），seek 机制换成
+            # 元素接口 video.currentTime（tools/probe_disney_inject.py 实测）。
+            print("[INFO] seek mechanism = media_element (pbx; fiber probe retired 2026-11-15)")
 
             shot(page, "disney_probe")
             print(f"[INFO] screenshot -> {Path(__file__).resolve().parents[1] / 'shots' / 'disney_probe.png'}")

@@ -4,11 +4,11 @@
 
 1. ``content_id``：播放页 URL 的 id 段（``/[locale/]play/<uuid>``，旧形态 ``/video/<id>``），
    复用 ``disneyplus_episodes.play_id``（切集实测 URL 真的会换，见该模块取证）。
-2. fiber 播放器对象：定位方式与 ``providers.DISNEYPLUS_PLAYER_JS`` 同构——
-   ``<video>`` 上方 React fiber 逐层上爬，找形状为 ``seek/scrub/play/pause`` 的对象；
-   这里只做**有界只读普查**（player 一层全键名、函数只记名字、字符串截 120、数组截 8、
-   嵌套对象再下探最多 2 层），在其中找 ``timeline.info`` 之外的结构化元数据
-   （剧名/季/集/集标题/时长）。命中两轴齐全的季集字段 → 坐标来源
+2. fiber 播放器对象：定位方式与旧 ``providers.DISNEYPLUS_PLAYER_JS`` 同构——
+   ``<video>`` 上方 React fiber 逐层上爬，找形状为 ``seek/scrub/play/pause`` 的对象。
+   **2026-11-15 播放器换代（pbx）后此来源已死**：控制面搬出 React（``<video>`` 上
+   没有 fiber、整树无控制对象，见 ``tools/probe_disney_inject.py``）；探针保留在这里
+   是因为它失败时自动退到来源 3，不阻断。命中时仍记
    ``source="player_api"``（最高置信）；``timeline.info.playheadPositionMs`` 只是
    播放位置，**只进 evidence**，不参与坐标/时长。
 3. DOM 文本：``document.title`` + 播放器附近可见文本里命中多语言季集模式的节点

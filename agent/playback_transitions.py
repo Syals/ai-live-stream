@@ -17,7 +17,8 @@ seek 重锚 / 门控推进 / 停滞窗口）收编为一张封闭推导表。本
   4 内容变化：新内容事实读不到 → transition_pending；否则 paused 双拍去抖
     （仅时长轴语义、正片可见）→ 坐标证据 → 完成证据 → 片头接管 → 兜底
     content_replaced_mid；
-  5 内容未变：episode_complete → player_missing → player_invisible →
+  5 内容未变：promo_playing（有限短时长，仅装配时长帽的站点）→
+    episode_complete → player_missing → player_invisible →
     same_paused → seek_back / 推进判定（单调或门控）/ 窗口内 same_playing /
     stalled_window。
 
@@ -71,6 +72,7 @@ VERDICT_EPISODE_ADVANCED_BY_COORDINATES = "episode_advanced_by_coordinates"
 VERDICT_EPISODE_REPLACED_HEAD = "episode_replaced_head"
 VERDICT_CONTENT_REPLACED_MID = "content_replaced_mid"
 VERDICT_TRANSITION_PENDING = "transition_pending"
+VERDICT_PROMO_PLAYING = "promo_playing"
 VERDICT_SAME_PLAYING = "same_playing"
 VERDICT_SAME_PAUSED = "same_paused"
 VERDICT_SEEK_BACK = "seek_back"
@@ -87,6 +89,7 @@ VERDICTS = (
     VERDICT_EPISODE_REPLACED_HEAD,
     VERDICT_CONTENT_REPLACED_MID,
     VERDICT_TRANSITION_PENDING,
+    VERDICT_PROMO_PLAYING,
     VERDICT_SAME_PLAYING,
     VERDICT_SAME_PAUSED,
     VERDICT_SEEK_BACK,
@@ -129,6 +132,12 @@ class TransitionCaps:
 
     stall_window_seconds: float = 15.0
     """停滞判定时间窗（秒）：last_advance_at 距 now 超过它且无推进 → stalled_window。"""
+
+    promo_max_duration_seconds: float | None = None
+    """非正片时长帽（秒）：feature 时长有限且低于它 ⇒ 在播的是预告/广告拼播
+    （verdict=promo_playing，交人工）。正片是 MSE 流、时长恒 null，有限小值只在
+    infoblock 预告/广告槽上出现（2026-11-15 实测 44 秒且跨拍增长）；None =
+    不启用（其余站点正片时长本来就有限，该判据会误伤短视频内容）。"""
 
 
 @dataclass(frozen=True)
@@ -336,6 +345,18 @@ def _derive_unchanged_content(record: PlaybackRecord, obs: TickObservation,
         # 离开暂停：暂停时钟归零（下一段暂停重新计时）。不能拿 last_advance_at 兼任——
         # 它在暂停期间每拍都被刷新（暂停是合法状态，不计停滞），差值恒为 0。
         rec.paused_since = None
+
+    if caps.promo_max_duration_seconds is not None:
+        usable = duration_usable(obs.duration)
+        if usable is not None and usable < caps.promo_max_duration_seconds:
+            # 在播的不是正片：有限短时长只出现在预告/广告拼播上（正片 MSE 时长恒
+            # null）。优先于完成/推进判定——预告播到自己的末尾不能当本集片尾
+            # （episode_complete），它的位置推进也不能当正常在播。记录不动基线，
+            # 终态处置（人工介入）由 worker 收口。
+            evidence["promo"] = {"duration": usable,
+                                 "threshold": caps.promo_max_duration_seconds,
+                                 "paused": obs.paused}
+            return Derivation(VERDICT_PROMO_PLAYING, rec, evidence)
 
     # 播完：ended 标记，或位置到达时长（duration>0 防除零/占位）。按任务书顺序
     # 先于 player_missing / paused 判（现行 paused 分支不查位置到尾，属有意差异）。
