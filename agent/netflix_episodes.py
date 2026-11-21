@@ -357,7 +357,9 @@ def advance_episode(
         landed_id = watch_id(page_url(page)) or current
     else:
         if controls.playing(page) is not None:
-            controls.pause(page)
+            # best_effort：片尾站点会重挂 MSE 源，那一刻读不到正片不等于没停下来
+            # （aws 同因实测 2026-11-18 18:48:57：paused=true 仍被判 pause_not_confirmed）。
+            controls.pause(page, best_effort=True)
         located = locate_next_control(page, controls)
         button = located["button"]
         if button is None:

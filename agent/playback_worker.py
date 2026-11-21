@@ -20,6 +20,7 @@ import contextlib
 import copy
 import json
 import queue
+import re
 import sys
 import threading
 import time
@@ -68,6 +69,7 @@ from playback_transitions import (
     VERDICT_PAGE_LEFT_DOMAIN,
     VERDICT_PLAYER_INVISIBLE,
     VERDICT_PLAYER_MISSING,
+    VERDICT_PROMO_PLAYING,
     VERDICT_SAME_PAUSED,
     VERDICT_SAME_PLAYING,
     VERDICT_SEEK_BACK,
@@ -143,9 +145,12 @@ PAUSE_TOO_LONG_SECONDS = 300.0
 # 换集/换内容的阈值常量（片尾窗口/片头窗口/时长漂移/比值帽/回退门槛）已迁至
 # ``playback_transitions``（本文件顶部 re-export）；monitor_tick 的分类判定不再
 # 散装比对这些门槛，全部交给推导层。
-# 转移待定（transition_pending）的有界确认预算：4 轮 × 1.5s = 6s。新内容事实读不到
+# 转移待定（transition_pending）的有界确认预算：20 轮 × 1.5s = 30s。新内容事实读不到
 # 时推导层绝不猜，但也不能无限等——预算耗尽按现行 identity 变化分支升级中断。
-TRANSITION_PENDING_MAX_ATTEMPTS = 4
+# 30s 的依据（2026-11-18 同一台机 netflix，6 次换页「首探针→读到正片」）：
+# 6.1 / 9.1 / 12.1 / 12.1 / 15.1 / 18.1 秒——旧的 6s 会在换页慢的那次误判中断
+# （Downloads/3 13:44 实测：4 轮全 pending → page_navigated）。
+TRANSITION_PENDING_MAX_ATTEMPTS = 20
 TRANSITION_PENDING_POLL_MS = 1_500
 # 推导层「内容转移」判定的集合（分派入口用）：接管三种 + 换片；episode_complete
 # 是同内容的片尾，不在此集合。内容转移的判定与顺序见 playback_transitions.derive。
@@ -383,6 +388,26 @@ def paused_of_state(provider: Provider, state: dict[str, Any] | None) -> bool | 
         return None
     paused = feature.get("paused")
     return None if paused is None else bool(paused)
+
+
+SUBTITLE_ONLY_NOTICE_RE = re.compile(
+    r"^\s*(?:subt[ií]tulos?|subtitles?)\s+"
+    r"(?:no\s+disponibles?|not\s+available|unavailable|n[aã]o\s+dispon[ií]ve(?:is|l)?)"
+    r"\s*\.?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _subtitle_only_notice(text: str | None) -> bool:
+    """整条文案只是「字幕不可用」类 toast：与播放无关，不构成内容错误。
+
+    实机（2026-11-18 06:04，Downloads/look）：拖动触发的「Subtítulos no disponibles」
+    恰好活到片尾塌缩那一拍，与「正片消失」叠成 content_or_player_error，把正常
+    切集打断成 playback_interrupted。字幕 toast 完全不影响播放——整条命中即放行
+    （快照原文案仍随心跳带回）；混入其它词（如「Vídeo no disponible」）不匹配，
+    仍走播放侧证据判据。
+    """
+    return bool(text) and bool(SUBTITLE_ONLY_NOTICE_RE.match(text.strip()))
 
 
 class PlaybackWorker:
@@ -1849,6 +1874,26 @@ class PlaybackWorker:
         page_only = provider.identify_selection is not None
         try:
             started = self._wait_for_advance(page, page_only=page_only)
+            # 「在播的不是正片」门（2026-11-15 事故）：infoblock 预告/广告拼播的
+            # ``<video>`` 是有限短时长（实测 44 秒且跨拍增长），而正片 MSE 时长恒
+            # null——有限短时长一律不是正片。报独立的 ``content_not_feature``，
+            # 不能让 from_start 走到 seek 才报误导性的 ``start_from_beginning_failed``
+            # （resume 同样不该监控预告循环）。仅装配了时长帽的站点启用。
+            promo_limit = provider.promo_max_duration_seconds
+            if promo_limit is not None:
+                started_feature = provider.feature_state(started)
+                started_duration = provider.duration_of(started_feature) \
+                    if started_feature is not None else None
+                if started_duration is not None and started_duration < promo_limit:
+                    raise CommandError(
+                        "content_not_feature",
+                        "The playing video is short-form promo content, "
+                        "not the feature title.",
+                        {"feature": started_feature,
+                         "duration_seconds": started_duration,
+                         "promo_max_duration_seconds": promo_limit,
+                         "pages": self._page_list()},
+                    )
             if start_mode == "from_start":
                 # 抑制必须先于 seek：拖动/点按钮本身会唤出控件，而 hold 模式下录制
                 # 就发生在暂停帧上——晚一步注入就会把控件条录进片头。
@@ -2506,6 +2551,10 @@ class PlaybackWorker:
                  "position_seconds": provider.time_of(snapshot)})
             self.end_candidate_exhausted = False
         content_error = provider.content_error(snapshot)
+        if _subtitle_only_notice(content_error):
+            # 字幕不可用 toast 与播放无关：放行，原文案仍随快照带回（见 helper 注释）。
+            self.debug("subtitle_notice_ignored", message=content_error)
+            content_error = None
         if content_error and self._content_error_blocks_playback(snapshot, feature):
             confirm = self._content_error_confirmed(page, snapshot, feature)
             if not confirm["blocks"]:
@@ -2593,6 +2642,7 @@ class PlaybackWorker:
             head_start_takeover=provider.head_start_takeover,
             progress_min_seconds=provider.progress_min_seconds,
             stall_window_seconds=provider.stall_window_seconds,
+            promo_max_duration_seconds=provider.promo_max_duration_seconds,
         )
 
     def _project_observation(self, page: Page,
@@ -2720,6 +2770,25 @@ class PlaybackWorker:
             self.record = derivation.record
             self._emit_observation("playback_heartbeat", None, "page_navigating")
             return False
+        if verdict == VERDICT_PROMO_PLAYING:
+            # 在播的换成了/落在了预告或广告拼播上（有限短时长，启动门本应拦住；
+            # 监控中途才出现即内容已被替换）。这不是停滞也不是片尾——硬分类交人工；
+            # 不走 _escalate：恢复目标指向旧集，宿主自动重试只会重播已不在播的内容
+            # （与 content_changed_unconfirmed 同一取舍）。
+            self.monitoring = False
+            self.next_sample_at = None
+            self.state = WorkerState.ENDED
+            self._set_overlay_hidden(self.page, False)
+            evidence = {
+                **derivation.evidence,
+                "url": safe_url(page.url),
+                "last_position": self.last_position,
+                "last_duration": self.last_duration,
+                "content_id": self.content_id,
+            }
+            self.debug("promo_playing", **evidence)
+            self._manual_intervention("content_not_feature", **evidence)
+            return True
         if verdict in (VERDICT_PLAYER_MISSING, VERDICT_PLAYER_INVISIBLE):
             reason = ("feature_player_missing" if verdict == VERDICT_PLAYER_MISSING
                       else "feature_player_invisible")
@@ -3264,8 +3333,15 @@ class PlaybackWorker:
         self._audit_aws_player_action(page, "playing_check", state=state, decision=decision)
         return feature if decision == "playing" else None
 
-    def _pause_feature(self, page: Page) -> float | None:
-        """暂停正片并返回暂停位置；确认失败抛 CommandError。"""
+    def _pause_feature(self, page: Page, *, best_effort: bool = False) -> float | None:
+        """暂停正片并返回暂停位置；确认失败抛 CommandError。
+
+        ``best_effort`` 只给片尾导航前那一次防御性暂停用：片尾站点会重挂 MSE 源，
+        那一刻 ``duration`` 会变回 null（实测 2026-11-18 18:48:57：同一元素 33ms 内
+        从 `dur=2571/ready=4/network=2` 变成 `dur=null/ready=0/network=0/paused=true`），
+        身份判据读不到正片并不等于「没停下来」。此时只要没有任何未静音的视频在播
+        就视为已停；读到确实在播仍报确认失败。落地暂停不得启用。
+        """
         self._audit_aws_player_action(page, "before_pause")
         try:
             control = self._set_playback_state(page, False)
@@ -3275,13 +3351,29 @@ class PlaybackWorker:
         self._audit_aws_player_action(page, "pause_result", control={
             key: control.get(key) for key in ("ok", "mechanism", "reason", "quiet_reason")})
         if not control.get("ok"):
+            if best_effort and self._feature_not_playing(page):
+                self._audit_aws_player_action(page, "pause_skipped", reason="feature_gone")
+                return None
             raise CommandError(
                 "pause_not_confirmed",
                 "The feature player did not confirm paused.",
-                {"mechanism": control.get("mechanism")},
+                {"mechanism": control.get("mechanism"),
+                 "quiet_reason": control.get("quiet_reason")},
             )
         state = self.provider.read_state(page)
         return self.provider.time_of(state)
+
+    def _feature_not_playing(self, page: Page) -> bool:
+        """没有任何未静音的视频在播（正片已卸载/已停）；静音 hero 预告不算。
+
+        只看 ``paused`` 会被详情页那个自动播放的静音预告挡回去（与 ``PROBE_JS``
+        区分正片的依据一致）。``read_state`` 抛错时照旧上抛：读不到与读出错不能
+        混为一谈——静默跳过会把一次真故障变成「已暂停」。
+        """
+        state = self.provider.read_state(page) or {}
+        videos = state.get("videos") or []
+        return not any(video.get("paused") is False and video.get("muted") is False
+                       for video in videos)
 
     def _close_player(self, page: Page) -> None:
         """Escape 关闭播放器覆盖层，并验证正片已从 DOM 消失（0x0 或无正片）。
@@ -3606,6 +3698,7 @@ class PlaybackWorker:
                    session_id=self.session_id, anchor=landed.get("anchor"),
                    url=safe_url(page.url), mechanism=landed.get("mechanism"),
                    clicked=landed.get("clicked"), range=landed.get("range"),
+                   range_note=landed.get("range_note"),
                    inventory=landed.get("inventory"))
         if landed.get("duration_seconds") is None:
             landed["duration_seconds"] = self._episode_duration(page)

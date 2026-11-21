@@ -145,6 +145,10 @@ ADVANCE_INVENTORY_POLLS = 20
 # 监控拍内的「换内容确认」是只读快查，不能把一拍拖成几十秒：5s 封顶。
 CONFIRM_INVENTORY_POLLS = 5
 
+# 切段没生效而重载季页时，注水只给 8s：重载+重试整块只加在原本注定失败的路径上，
+# 而该路径可能跑在 stop_monitor 的补做里（宿主 StopMonitor 读超时 60s）。
+RELOAD_INVENTORY_POLLS = 8
+
 # 长季的集清单按 24 集分段渲染（实测 70 集一季 → 1-24 / 25-48 / 49-70），
 # 未选中的段里的集卡片根本不在 DOM；点开区间下拉是切段的唯一手段。
 RANGE_LABEL_RE = re.compile(
@@ -336,15 +340,57 @@ def range_covering(ranges: list[tuple[int, int]], episode: int) -> tuple[int, in
     return None
 
 
-def _wait_selected_range(page: Page, span: tuple[int, int],
-                         timeout_ms: int = RANGE_SELECTED_TIMEOUT_MS) -> bool:
-    """等区间下拉的选中段真的变成 ``span``（点击「成功」不等于切段成功）。"""
-    deadline = time.monotonic() + timeout_ms / 1000
+def entries_in_span(inventory: dict[str, Any], span: tuple[int, int]) -> bool:
+    """当前渲染的集卡片是否全部落在 ``span`` 内（切段是否真的生效）。
+
+    集号来自卡片自身的 ``aria-label``（``T3 E27``）或 ``h3`` 标题（``27. Capítulo 27``），
+    所以这是纯页面读数，不靠截图也不靠控件文案。
+    """
+    entries = inventory.get("entries") or {}
+    if not entries:
+        return False
+    return all(span[0] <= episode <= span[1] for (_season, episode) in entries)
+
+
+def entries_span(inventory: dict[str, Any]) -> list[int] | None:
+    """证据用：当前卡片实际覆盖的集号区间（读不到给 None）。"""
+    episodes = [episode for (_season, episode) in (inventory.get("entries") or {})]
+    return [min(episodes), max(episodes)] if episodes else None
+
+
+def _as_span_list(span: tuple[int, int] | None) -> list[int] | None:
+    """区间转成 JSON 友好的证据形状（``range_selected`` 是 tuple）。"""
+    return list(span) if span else None
+
+
+def _wait_range_applied(page: Page, span: tuple[int, int], *,
+                        target: tuple[int, int] | None = None,
+                        timeout_ms: float | None = None) -> dict[str, Any]:
+    """等「控件选中 span **且** 卡片换成该段」：点击成功/控件变化都不等于生效。
+
+    2026-11-18 19:46 实机（Downloads/1，70 集一季）：控件读数曾变成 [25,48]，
+    而卡片 15 秒里一直是 E1-E24，最后控件又退回 [1,24]。旧判据只看控件值，
+    于是判成功，后 15 秒全在旧段里找 E41，报成 ``inventory_incomplete``。
+
+    ``target`` 存在时，目标集已出现在清单里也算生效——卡片没完全换掉但目标已在
+    （DOM 新旧混杂）不应该被当成失败。``timeout_ms`` 为 None 时用模块常量（调用时
+    读取，测试可以把预算改小，失败路径不必真空转满 3 秒）。
+    """
+    budget = RANGE_SELECTED_TIMEOUT_MS if timeout_ms is None else timeout_ms
+    deadline = time.monotonic() + budget / 1000.0
+    evidence: dict[str, Any] = {"widget": False, "cards": False, "polls": 0,
+                                "selected": None, "entries_span": None}
     while True:
-        if read_inventory(page).get("range_selected") == span:
-            return True
-        if time.monotonic() >= deadline:
-            return False
+        inventory = read_inventory(page)
+        evidence["polls"] += 1
+        evidence["selected"] = _as_span_list(inventory.get("range_selected"))
+        evidence["widget"] = inventory.get("range_selected") == span
+        evidence["cards"] = entries_in_span(inventory, span) or (
+            target is not None and target in inventory["entries"])
+        evidence["entries_span"] = entries_span(inventory)
+        evidence["applied"] = evidence["widget"] and evidence["cards"]
+        if evidence["applied"] or time.monotonic() >= deadline:
+            return evidence
         page.wait_for_timeout(RANGE_SELECTED_POLL_MS)
 
 
@@ -366,7 +412,9 @@ def _range_option_visible(page: Page, option: str) -> bool:
 
 
 def select_episode_range(page: Page, inventory: dict[str, Any],
-                         span: tuple[int, int]) -> dict[str, Any]:
+                         span: tuple[int, int], *,
+                         attempts: int = RANGE_SELECT_ATTEMPTS,
+                         target: tuple[int, int] | None = None) -> dict[str, Any]:
     """原生点击区间下拉并选中 ``span``（长季的集卡片只在选中段里渲染）。
 
     实测（2026-11-13，Edge 网页窗口）：可见触发点是
@@ -379,8 +427,9 @@ def select_episode_range(page: Page, inventory: dict[str, Any],
       浮层开启、段项可见、再次点触发点后三次重试全部 TimeoutError）；
     - 点击成功不等于切段成功：11:21 那次两次点击都成功返回，``range_selected``
       却仍是 [1,24]，后 15s 全在旧段里找 E26，报成 ``inventory_incomplete``。
-    所以每轮先看段项是否已可见（可见就直接点，不碰触发点），点后轮询选中段；
-    全轮未换段时报 ``range_not_switched``，让证据能区分「没拖成」与「清单不完整」。
+    所以每轮先看段项是否已可见（可见就直接点，不碰触发点），点后轮询选中段**与卡片**；
+    全轮未生效时按证据分两种：控件从来没换过报 ``range_not_switched``，
+    控件换了但卡片没跟着换（或随后退回）报 ``range_cards_stale``。
     """
     label = (inventory.get("range_labels") or {}).get(span)
     input_id = inventory.get("range_input_id")
@@ -393,10 +442,12 @@ def select_episode_range(page: Page, inventory: dict[str, Any],
     trigger = f'label[for="{input_id}"]'
     option = f'a[aria-label="{label}"]'
     result["trigger"] = trigger
-    if inventory.get("range_selected") == span:
+    if inventory.get("range_selected") == span and (
+            entries_in_span(inventory, span)
+            or (target is not None and target in inventory["entries"])):
         result.update(clicked=True, reused=True)
         return result
-    for attempt in range(1, RANGE_SELECT_ATTEMPTS + 1):
+    for attempt in range(1, attempts + 1):
         try:
             if not _range_option_visible(page, option):
                 page.locator(trigger).first.click(timeout=RANGE_CLICK_TIMEOUT_MS)
@@ -410,49 +461,115 @@ def select_episode_range(page: Page, inventory: dict[str, Any],
                                        "error": exc.__class__.__name__})
             _dismiss_range_listbox(page)
             continue
-        switched = _wait_selected_range(page, span)
-        result["attempts"].append({"attempt": attempt, "switched": switched})
-        if switched:
-            result["clicked"] = True
+        applied = _wait_range_applied(page, span, target=target)
+        result["attempts"].append({"attempt": attempt,
+                                   **{key: applied[key] for key in
+                                      ("widget", "cards", "selected", "entries_span")}})
+        if applied["applied"]:
+            result.update(clicked=True, widget=True, cards=True)
             return result
-    result["reason"] = "range_not_switched"
-    result["selected"] = read_inventory(page).get("range_selected")
+    result["reason"] = ("range_cards_stale"
+                        if any(item.get("widget") for item in result["attempts"])
+                        else "range_not_switched")
+    result["selected"] = _as_span_list(read_inventory(page).get("range_selected"))
     return result
+
+
+def _reload_season_page(page: Page, season_url: str | None) -> None:
+    """重载季页并给它 3 秒注水窗口（切段没生效时用来复位 SPA 分页状态）。"""
+    if not season_url:
+        return
+    page.goto(season_url, wait_until="domcontentloaded", timeout=60_000)
+    page.wait_for_timeout(3000)
+
+
+def _reload_and_reselect(page: Page, span: tuple[int, int], first: dict[str, Any],
+                         reload: Any,
+                         target: tuple[int, int] | None = None) -> dict[str, Any]:
+    """切段没生效时重载季页再试一轮（SPA 分页状态只在重载后才复位）。
+
+    有界：重载由调用方给（dcl + 3s 固定等待），注水最多 ``RELOAD_INVENTORY_POLLS``
+    秒，重试只给 1 轮（每轮上限 ``RANGE_SELECTED_TIMEOUT_MS``）。
+    """
+    note: dict[str, Any] = {
+        "reloaded": True,
+        "first": {"reason": first.get("reason"), "attempts": first.get("attempts")},
+    }
+    try:
+        reload()
+    except PlaywrightError as exc:
+        note["error"] = exc.__class__.__name__
+        return {"clicked": False, "reason": "range_reload_failed", **note}
+    inventory, hydration = wait_for_inventory_entries(
+        page, read_inventory(page), polls=RELOAD_INVENTORY_POLLS)
+    note["hydration"] = hydration
+    second = select_episode_range(page, inventory, span, attempts=1, target=target)
+    note["second"] = {"reason": second.get("reason"),
+                     "attempts": second.get("attempts")}
+    if second.get("clicked"):
+        return {**second, **note, "clicked": True}
+    return {"clicked": False,
+            "reason": second.get("reason") or "range_not_switched", **note}
 
 
 def ensure_episode_listed(page: Page, season: int, episode: int, *,
                           inventory: dict[str, Any] | None = None,
+                          reload: Any = None,
                           ) -> tuple[dict[str, Any], dict[str, Any]]:
     """确保 ``(season, episode)`` 的集入口出现在清单里（必要时先切到它的区间段）。
 
     未切段的清单只描述**当前渲染的那一段**集卡片，所以「读不到 E+1」并不可靠；
     返回 ``(inventory, note)``，``note.switched`` 说明是否动过区间控件。
+
+    ``reload`` 是可选的「重载季页」回调：只在切段没生效时调用，且只重试一轮。
+    只给片尾切集传（``advance_episode``）；只读确认链（``confirm_swapped_episode`` /
+    启动时取集入口）保持不传，重载页面会改变那些路径的语义。
     """
+    target = (season, episode)
     inv = inventory if inventory is not None else read_inventory(page)
-    if (season, episode) in inv["entries"]:
-        return inv, {"switched": False, "range": inv.get("range_selected")}
+    if target in inv["entries"]:
+        return inv, {"switched": False, "range": _as_span_list(inv.get("range_selected"))}
     span = range_covering(inv["ranges"], episode)
     if span is None:
         return inv, {"switched": False, "reason": "not_in_any_range"}
-    if inv.get("range_selected") == span:
+    if inv.get("range_selected") == span and (
+            entries_in_span(inv, span) or target in inv["entries"]):
         click: dict[str, Any] = {"clicked": True, "reused": True}
     else:
-        click = select_episode_range(page, inv, span)
+        click = select_episode_range(page, inv, span, target=target)
+        # 只有「控件换了但卡片没跟着换」才值得重载：控件从来没动过说明点击/浮层
+        # 本身有问题，重载只会多花 3 秒（实测签名见 _wait_range_applied 注释）。
+        if not click.get("clicked") and reload is not None \
+                and click.get("reason") == "range_cards_stale":
+            click = _reload_and_reselect(page, span, click, reload, target=target)
         if not click.get("clicked"):
-            return inv, {"switched": False, "range": list(span),
-                         "click": click.get("reason"),
-                         "range_selected": list(click["selected"])
-                         if click.get("selected") else inv.get("range_selected"),
-                         "attempts": click.get("attempts")}
+            note = {"switched": False, "range": list(span),
+                    "click": click.get("reason"),
+                    "range_selected": (list(click["selected"])
+                                       if click.get("selected") else _as_span_list(
+                                           inv.get("range_selected"))),
+                    "attempts": click.get("attempts")}
+            if click.get("reloaded"):
+                note["reload"] = {key: click.get(key) for key in
+                                  ("reloaded", "first", "hydration", "second", "error")
+                                  if click.get(key) is not None}
+            return inv, note
+    if click.get("reloaded"):
+        inv = read_inventory(page)
     for _ in range(RANGE_POLLS):
-        if (season, episode) in inv["entries"]:
+        if target in inv["entries"]:
             break
         page.wait_for_timeout(RANGE_POLL_MS)
         inv = read_inventory(page)
-    return inv, {"switched": True, "range": list(span),
-                 "listed": (season, episode) in inv["entries"],
-                 "click": click.get("reason") or click.get("option_label"),
-                 "attempts": click.get("attempts")}
+    note = {"switched": True, "range": list(span),
+            "listed": target in inv["entries"],
+            "click": click.get("reason") or click.get("option_label"),
+            "attempts": click.get("attempts")}
+    if click.get("reloaded"):
+        note["reload"] = {key: click.get(key) for key in
+                           ("reloaded", "first", "hydration", "second", "error")
+                           if click.get(key) is not None}
+    return inv, note
 
 
 def read_inventory_for_hero(page: Page) -> dict[str, Any]:
@@ -821,9 +938,11 @@ def advance_episode(
     （``hero_fallback=False``）：都解析不出就报 ``episode_identity_unknown`` 转人工，
     而不是靠已经翻转的指针猜一集然后跳集。
     """
-    # 片尾自动连播可能已把别的节目放出来：先停住再回详情页
+    # 片尾自动连播可能已把别的节目放出来：先停住再回详情页。
+    # best_effort：片尾站点会重挂 MSE 源（dur 变回 null），那一刻读不到正片并不等于
+    # 没停下来（实测 2026-11-18 18:48:57：paused=true 仍被判 pause_not_confirmed）。
     if controls.playing(page) is not None:
-        controls.pause(page)
+        controls.pause(page, best_effort=True)
     controls.close_player(page)
     _check_cancelled(controls)
     try:
@@ -871,8 +990,9 @@ def advance_episode(
              "entries": sorted(f"T{season}E{episode}"
                                for season, episode in inventory["entries"])},
         )
-    inventory, range_note = ensure_episode_listed(page, current[0], current[1] + 1,
-                                                  inventory=inventory)
+    inventory, range_note = ensure_episode_listed(
+        page, current[0], current[1] + 1, inventory=inventory,
+        reload=(lambda: _reload_season_page(page, season_url)) if season_url else None)
     _check_cancelled(controls)
     nxt = compute_next(current, inventory["entries"], inventory["seasons"],
                        ranges=inventory["ranges"])
@@ -943,5 +1063,6 @@ def advance_episode(
                                 inventory=inventory),
         "mechanism": "entry_url",
         "range": range_note.get("range"),
+        "range_note": range_note,
         "inventory": hydration,
     }
