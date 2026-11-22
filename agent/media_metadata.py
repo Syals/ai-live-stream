@@ -3,7 +3,8 @@
 为什么单独一个模块：``next_episode_ready`` 的 ``episode`` 只放**内容身份**（季/集号读不到
 就省略，见 ``episode_continuity``），而标题、时长这类**描述性**字段各站来源不同 ——
 Prime 是季页集卡片的 ``h3``（``3. Capítulo 3: …``）、Netflix 是播放器 ``[data-uia=video-title]``
-（剧名+集号+集名拼成一个串）、Disney+ 只有 ``document.title``。站点模块只负责把读到的原文放进
+（剧名+集号+集名拼成一个串）、Disney+ 是播放器标题栏的 ``T1:E4 集标题``（季集号+集标题）。
+站点模块只负责把读到的原文放进
 raw dict（页面知识留在站点模块），这里负责归一化成对外契约，宿主不必按 provider 分支。
 
 契约（``docs/CONTINUOUS_EPISODE_MONITORING.md`` §4.1）：
@@ -11,13 +12,18 @@ raw dict（页面知识留在站点模块），这里负责归一化成对外契
 - 固定 9 个键，**永远全部出现**；读不到就是 ``null`` —— ``null`` 表示「该站点读不到」，
   既不是 0 也不是空串，不能当判据；
 - ``kind`` 只有 ``episode`` / ``movie`` / ``unknown``：**季/集号读不到不等于电影**，
-  那种情况是 ``unknown``（Netflix / Disney+ 实测拿不到季集号）；
-- ``episode_title`` / ``display_title`` 是**站点原文**，可能带「3. Capítulo 3:」这类前缀，
+  那种情况是 ``unknown``（Disney+ 的标题栏读不到季集号时、Netflix 的元数据树不可用时）；
+- ``episode_title`` / ``display_title`` 是**站点原文**（Disney+ 的集标题是标题栏里季集标记
+  **之后**那段），可能带「3. Capítulo 3:」这类前缀，
   也可能随市场语言变化 —— 与仓库「文案随语言变、不当判据」的规矩一致，这里不做解析；
 - ``content_id`` 与事件里的 ``episode.detail_id`` **恒同值**（身份以状态机锚点为准，
   页面读数不得推翻）；
 - ``source`` 记录这组值的读数来源（``aws_inventory`` / ``netflix_player_title`` /
   ``disneyplus_play_page`` / ``episode_anchor``），事后能判断某个字段为什么是 ``null``。
+
+``season`` 的录制命名兜底（读不到写 1）**不在这里做**：那是事件载荷的命名标签
+（宿主按 `<名>_T%d_E%d` 拼文件名，没有“未知”表示），由
+``playback_worker._episode_payload`` 在调用前填好；本模块对任何未知字段仍写 ``null``。
 """
 
 from __future__ import annotations

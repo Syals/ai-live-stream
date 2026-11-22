@@ -464,6 +464,15 @@ def advance_episode(
        页面上没有任何「下一集」候选时报 ``no_next_episode``（不等于剧集完结；
        Disney+ 单部电影、季末最后一集都走这里）。
 
+    3. **落地坐标（T/E）**：Disney+ 的季/集号只在播放器标题栏（``title-bug``）里，且随控件
+       一起淡出（2026-11-22 实机，``shots/disney-vod.json``）。所以落地后调
+       ``disneyplus_vod.read_vod(page, reveal=controls.reveal)``：零动作读不到就做一次真实
+       指针位移再读，命中时写进 ``anchor.season/episode`` 与 ``media``
+       （`next_episode_ready` 的 ``episode``/``media`` 由此带上 T/E）；读不到就不填，不猜。
+       **可能是半坐标**：站点实测存在省略季号前缀的标题栏（``13: E11 El final feliz de
+       Madison``，那行的裸数字 13 就是季号），此时只填集号；季号的 ``1`` 兜底只作录制
+       文件命名标签，由 worker 在事件载荷里加。
+
     ``season_url`` / ``detail_url`` / ``target_url`` / ``started_label`` /
     ``current_entry_url`` 是 Prime 那套季页清单与入口锚点的入参，Disney+ 用不到
     （集身份就在播放页 URL 的 uuid 里）；保留形参只为统一 provider 钩子的签名，
@@ -504,12 +513,49 @@ def advance_episode(
         landing = wait_for_new_episode(page, controls, previous_id=current,
                                        baseline=baseline)
     position = controls.pause(page) if pause else None
+    # 落地坐标与媒体元数据：Disney+ 的季/集号只在播放器标题栏（title-bug）里，且那块
+    # 随控件一起淡出（2026-11-22 实机，``shots/disney-vod.json``）。这里给一次动作预算：
+    # 零动作读不到时唤出控件再读（一次真实位移，不点击不按键）。延迟导入：
+    # disneyplus_vod 反向依赖本模块的 play_id/page_url，顶层互相 import 会成环。
+    import disneyplus_vod
+
+    vod = disneyplus_vod.read_vod(page, reveal=lambda: controls.reveal(page))
+    anchor: dict[str, Any] = {"detail_id": landing["detail_id"], "entry_url": page_url(page)}
+    media: dict[str, Any] = {"display_title": page_title(page),
+                             "source": "disneyplus_play_page"}
+    if vod.readable:
+        # 两轴分开填：标题栏实测可能是「只有集号」的半坐标（``13: E11 …``，站点省略了
+        # 季号的 ``T`` 前缀），那个集号照样能用；季号读不到就不填（不猜），事件载荷里
+        # 由 worker 兜底 1 作命名标签（见 ``playback_worker._episode_payload``）。
+        if vod.season is not None:
+            anchor["season"] = vod.season
+        if vod.episode is not None:
+            anchor["episode"] = vod.episode
+        media.update(content_id=landing["detail_id"], series_title=vod.series_title,
+                     season=vod.season, episode=vod.episode,
+                     episode_title=vod.episode_title,
+                     source=f"disneyplus_{vod.source}")
+    # 落地坐标的读数证据（审计用）：命中与否、唤出次数、被可见性否决的候选原文。
+    # 之前只写进 media，读不到时日志里完全看不出是「标题栏没挂载」还是「解析不出
+    # 季集」（D:/look 19 条 next_episode_ready 全是 null，就是这么造出来的）。
+    # 这条审计是常开写盘的，所以只带与坐标相关的字段，不抄整份普查（键名清单等）。
+    evidence = vod.evidence if isinstance(vod.evidence, dict) else {}
+    player_api = evidence.get("player_api") if isinstance(evidence.get("player_api"), dict) else {}
+    dom_title = (evidence.get("dom_video_title")
+                 if isinstance(evidence.get("dom_video_title"), dict) else {})
+    vod_evidence = {key: value for key, value in {
+        "title_bug": evidence.get("title_bug"),
+        "player_api_found": player_api.get("found"),
+        "dom_video_title_hits": dom_title.get("hit_count"),
+        "read_error": evidence.get("read_error"),
+    }.items() if value is not None}
     return {
-        "anchor": {"detail_id": landing["detail_id"], "entry_url": page_url(page)},
+        "anchor": anchor,
         "position_seconds": position,
-        "media": {"display_title": page_title(page),
-                  "source": "disneyplus_play_page"},
+        "media": media,
         "mechanism": mechanism,
         "landing": landing,
+        "vod": vod.to_payload(),
+        "vod_evidence": vod_evidence,
         **({"clicked": clicked} if clicked else {}),
     }

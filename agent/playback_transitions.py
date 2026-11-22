@@ -15,8 +15,10 @@ seek 重锚 / 门控推进 / 停滞窗口）收编为一张封闭推导表。本
   2 readable=False 且无换内容证据 → navigating（stall_samples+1）；
   3 内容变化检测（``content_changed``：identity 轴优先，时长轴次之）；
   4 内容变化：新内容事实读不到 → transition_pending；否则 paused 双拍去抖
-    （仅时长轴语义、正片可见）→ 坐标证据 → 完成证据 → 片头接管 → 兜底
-    content_replaced_mid；
+    （仅时长轴语义、正片可见）→ 坐标证据 → 身份变化即换集（disneyplus）→
+    完成证据 → 片头接管 → 兜底 content_replaced_mid；
+    「换了另一部剧 + 旧内容已到片尾」判 series_changed_at_end（本剧没有下一集，
+    站点播的是别的剧；只有剧级身份能力位打开的站点装配，见 series_identity）；
   5 内容未变：promo_playing（有限短时长，仅装配时长帽的站点）→
     episode_complete → player_missing → player_invisible →
     same_paused → seek_back / 推进判定（单调或门控）/ 窗口内 same_playing /
@@ -68,6 +70,7 @@ VERDICT_PLAYER_MISSING = "player_missing"
 VERDICT_PLAYER_INVISIBLE = "player_invisible"
 VERDICT_EPISODE_COMPLETE = "episode_complete"
 VERDICT_EPISODE_ADVANCED = "episode_advanced"
+VERDICT_SERIES_CHANGED_AT_END = "series_changed_at_end"
 VERDICT_EPISODE_ADVANCED_BY_COORDINATES = "episode_advanced_by_coordinates"
 VERDICT_EPISODE_REPLACED_HEAD = "episode_replaced_head"
 VERDICT_CONTENT_REPLACED_MID = "content_replaced_mid"
@@ -85,6 +88,7 @@ VERDICTS = (
     VERDICT_PLAYER_INVISIBLE,
     VERDICT_EPISODE_COMPLETE,
     VERDICT_EPISODE_ADVANCED,
+    VERDICT_SERIES_CHANGED_AT_END,
     VERDICT_EPISODE_ADVANCED_BY_COORDINATES,
     VERDICT_EPISODE_REPLACED_HEAD,
     VERDICT_CONTENT_REPLACED_MID,
@@ -135,9 +139,29 @@ class TransitionCaps:
 
     promo_max_duration_seconds: float | None = None
     """非正片时长帽（秒）：feature 时长有限且低于它 ⇒ 在播的是预告/广告拼播
-    （verdict=promo_playing，交人工）。正片是 MSE 流、时长恒 null，有限小值只在
-    infoblock 预告/广告槽上出现（2026-11-15 实测 44 秒且跨拍增长）；None =
-    不启用（其余站点正片时长本来就有限，该判据会误伤短视频内容）。"""
+    （verdict=promo_playing，交人工）。**Disney+ 不装配**（2026-11-22 重新取证）：
+    它的元素 ``duration`` 是 MSE 分段（25-68 秒、随分段增长），不是整集；
+    整集时长在站点进度条 ``aria-valuemax``。None = 不启用。"""
+
+    identity_change_confirms_advance: bool = False
+    """身份轴变化本身即换集（disneyplus：播放页 URL 的 uuid 就是集身份）。
+
+    True 时 identity 变化直接判 ``episode_advanced``，不再等位置/时长读完——站点
+    换集时新内容可能还没挂上播放器（位置/时长都读不到），而 URL 在同一拍就变了。
+    坐标证据（vod_reader）仍优先：它能区分「邻接的下一集」与「换了另一部剧」。
+    代价：用户手动切到另一部剧也会被当成切集接管（与 head_start_takeover 同一取舍）。
+    """
+
+    series_identity: bool = False
+    """``vod_reader`` 的 ``series_title`` 可当剧级身份判据（disneyplus 实机）。
+
+    Disney+ 的季/集号只在播放器标题栏里，换内容那一刻控件常已收起；而
+    ``document.title`` 在同一拍就是新剧名（2026-11-22 ``D:/look``：站点从
+    ``The Beauty`` S1E11 自动跳到 ``American Horror Story``）。开启后：
+    - 坐标不可用时用剧名区分「同剧下一集」与「换剧」（``series_relation``）；
+    - 换剧且旧内容已到片尾 → ``series_changed_at_end``（不是切集，是剧到此为止）。
+    aws/netflix 不装配：前者走季页清单确认链，后者的标题原文含集号（不能整串比）。
+    """
 
 
 @dataclass(frozen=True)
@@ -226,6 +250,58 @@ def content_changed(record: PlaybackRecord, obs: TickObservation,
     return False, {}
 
 
+def completion_evidence(record: PlaybackRecord,
+                        caps: TransitionCaps) -> dict[str, Any] | None:
+    """完结证据（旧基线自比）：上一拍内容位置已进入片尾窗口。
+
+    收编 ``_episode_replaced`` 的 near_end / ``_content_swap`` 的 "ended"：
+    ``last_position ≥ last_duration − end_window``。位置或时长读不到时返回
+    None（不猜）；返回片段只含标量，可直接进 evidence。
+    """
+    if record.last_position is None or record.last_duration is None:
+        return None
+    if record.last_position < record.last_duration - caps.end_window:
+        return None
+    return {"last_position": record.last_position,
+            "last_duration": record.last_duration,
+            "end_window": caps.end_window}
+
+
+def coordinates_adjacent(old_season: int | None, old_episode: int | None,
+                         new_season: int | None, new_episode: int | None) -> bool | None:
+    """两套坐标是否「同剧邻接」（同季 E+1 或跨季首集）。
+
+    返回 True/False；任一坐标缺失返回 None（未知，不猜）。
+    坐标邻接是「这是下一集」的强证据：worker 的落地剧名校验用它排除
+    剧名装饰差异造成的误判（同季 E+1 / 跨季首集不比较剧名）。
+    """
+    if None in (old_season, old_episode, new_season, new_episode):
+        return None
+    return bool(
+        (new_season == old_season and new_episode == old_episode + 1)
+        or (new_season == old_season + 1 and new_episode == 1))
+
+
+def series_relation(old: VodInfo | None,
+                    new: VodInfo | None) -> dict[str, Any] | None:
+    """剧级关系（只比剧名）：坐标不可用时识别「换剧」的唯一手段。
+
+    Disney+ 的季/集号只在播放器标题栏里，换集/换剧那一刻控件常已收起
+    （2026-11-22 ``D:/look``：The Beauty S1E11 → American Horror Story 时
+    ``coordinates_known()=False``），而 ``document.title`` 在同一拍就是新剧名。
+    因此这里只做**相等性**比较、不做语义解析：任一侧剧名为空就返回 None
+    （与 vod_info 规矩 5 一致，不把未知当同剧）。
+    """
+    if old is None or new is None:
+        return None
+    if not old.series_title or not new.series_title:
+        return None
+    different = old.series_title != new.series_title
+    return {"old_series": old.series_title, "new_series": new.series_title,
+            "relation": "different_series" if different else "same_series",
+            "different": different}
+
+
 def coordinate_relation(old: VodInfo | None,
                         new: VodInfo | None) -> dict[str, Any] | None:
     """结构化坐标比对：可判定时返回关系证据；坐标或剧名不完整返回 None（不猜）。
@@ -246,10 +322,10 @@ def coordinate_relation(old: VodInfo | None,
     }
     if old.series_title != new.series_title:
         payload.update(relation="different_series", adjacent=False)
-    elif new.season == old.season and new.episode == old.episode + 1:
-        payload.update(relation="next_episode", adjacent=True)
-    elif new.season == old.season + 1 and new.episode == 1:
-        payload.update(relation="next_season_first_episode", adjacent=True)
+    elif coordinates_adjacent(old.season, old.episode, new.season, new.episode):
+        relation = "next_episode" if new.season == old.season \
+            else "next_season_first_episode"
+        payload.update(relation=relation, adjacent=True)
     else:
         payload.update(relation="non_adjacent_same_series", adjacent=False)
     return payload
@@ -277,6 +353,26 @@ def derive(record: PlaybackRecord, obs: TickObservation,
 
     evidence: dict[str, Any] = {"content_change": fragment}
     relation = coordinate_relation(record.vod, obs.vod_now)
+    # 剧级关系（只比剧名）：只有声明了 series_identity 的站点参与——它与坐标证据
+    # 是两条独立来源，坐标读不到时它仍能区分「同剧下一集」与「换了另一部剧」。
+    series = series_relation(record.vod, obs.vod_now) if caps.series_identity else None
+    # a0. 身份即集身份（disneyplus）：播放页 URL 的 uuid 变了就确认换集，
+    # 不再等位置/时长补齐（站点换集瞬间新内容常常还挂不上播放器）。
+    # 坐标证据可用时不抢判（relation 交给后面的坐标分支，它能区分邻集与换剧）。
+    if (caps.identity_change_confirms_advance and fragment.get("axis") == "identity"
+            and relation is None):
+        evidence["identity_change"] = {"was": record.content_id, "now": obs.identity}
+        if series is not None and series["different"]:
+            # 换了另一部剧：已到片尾 ⇒ 本剧到此为止（站点在季末自动播推荐剧）；
+            # 没到片尾 ⇒ 人工换片/异常，按换片中断交 worker 处理。
+            evidence["series"] = series
+            completion = completion_evidence(record, caps)
+            if completion is not None:
+                evidence["completion"] = completion
+                return Derivation(VERDICT_SERIES_CHANGED_AT_END, replace(record), evidence)
+            evidence["fallback"] = "different_series_before_the_end"
+            return Derivation(VERDICT_CONTENT_REPLACED_MID, replace(record), evidence)
+        return Derivation(VERDICT_EPISODE_ADVANCED, replace(record), evidence)
     # 步骤 4 前置：新内容事实一条都读不到（位置/时长 None 且坐标不可比对）时
     # 绝不下结论——transition_pending，不动基线，worker 补读 vod/下一拍再判。
     if (obs.position is None and obs.duration is None and relation is None):
@@ -306,17 +402,21 @@ def derive(record: PlaybackRecord, obs: TickObservation,
     # 不同剧，即使新内容在片头也判换片；邻接（同季+1 / 跨季首集）判切集。
     if relation is not None:
         evidence["coordinates"] = relation
+        if caps.series_identity and relation["relation"] == "different_series":
+            # 坐标已证明换剧；旧内容在片尾窗口内 ⇒ 季末/剧末（否则按换片中断）。
+            completion = completion_evidence(record, caps)
+            if completion is not None:
+                evidence["completion"] = completion
+                return Derivation(VERDICT_SERIES_CHANGED_AT_END, rec, evidence)
         verdict = (VERDICT_EPISODE_ADVANCED_BY_COORDINATES if relation["adjacent"]
                    else VERDICT_CONTENT_REPLACED_MID)
         return Derivation(verdict, rec, evidence)
 
     # b. 完成证据（收编 _episode_replaced 的 near_end / _content_swap 的 "ended"：
     # 均为旧基线自比——last_position ≥ last_duration − end_window）。
-    if (record.last_position is not None and record.last_duration is not None
-            and record.last_position >= record.last_duration - caps.end_window):
-        evidence["completion"] = {"last_position": record.last_position,
-                                  "last_duration": record.last_duration,
-                                  "end_window": caps.end_window}
+    completion = completion_evidence(record, caps)
+    if completion is not None:
+        evidence["completion"] = completion
         return Derivation(VERDICT_EPISODE_ADVANCED, rec, evidence)
 
     # c. 片头接管（caps.head_start_takeover 且旧集无完成证据——b 已先判）。
@@ -349,10 +449,10 @@ def _derive_unchanged_content(record: PlaybackRecord, obs: TickObservation,
     if caps.promo_max_duration_seconds is not None:
         usable = duration_usable(obs.duration)
         if usable is not None and usable < caps.promo_max_duration_seconds:
-            # 在播的不是正片：有限短时长只出现在预告/广告拼播上（正片 MSE 时长恒
-            # null）。优先于完成/推进判定——预告播到自己的末尾不能当本集片尾
-            # （episode_complete），它的位置推进也不能当正常在播。记录不动基线，
-            # 终态处置（人工介入）由 worker 收口。
+            # 在播的不是正片：有限短时长只在装配了该帽的站点上判（Disney+ 已撤销，
+            # 元素 duration 是 MSE 分段）。优先于完成/推进判定——预告播到自己的末尾
+            # 不能当本集片尾（episode_complete），它的位置推进也不能当正常在播。
+            # 记录不动基线，终态处置（人工介入）由 worker 收口。
             evidence["promo"] = {"duration": usable,
                                  "threshold": caps.promo_max_duration_seconds,
                                  "paused": obs.paused}
@@ -461,5 +561,6 @@ __all__ = [
     "DURATION_DRIFT_SECONDS", "EPISODE_DURATION_MAX_RATIO",
     "POSITION_REWIND_SECONDS", "VERDICTS",
     "PlaybackRecord", "TransitionCaps", "TickObservation", "Derivation",
+    "completion_evidence", "coordinates_adjacent", "series_relation",
     "content_changed", "coordinate_relation", "derive",
 ]

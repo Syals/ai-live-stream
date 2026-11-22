@@ -40,7 +40,6 @@ from playwright.sync_api import Page, sync_playwright
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent"))
 
 from providers import (
-    DISNEYPLUS_MEDIA_SEEK_JS,
     Provider,
     _disneyplus_seek_to_start,
     disneyplus_position,
@@ -54,6 +53,26 @@ if isinstance(sys.stdout, io.TextIOWrapper):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 PROVIDER_ID = "disneyplus"
+# 探针自己的复位/对照用：给元素前进赋值（**不是产线机制**，元素赋值路线已在
+# 2026-11-21 被实机否决；这里只用来把位置推到可测区间）。
+DISNEYPLUS_MEDIA_SEEK_JS = r"""([seconds]) => {
+  const vids = [];
+  const walk = (root) => {
+    for (const v of root.querySelectorAll('video')) vids.push(v);
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+  };
+  walk(document);
+  const sized = vids.filter((v) => v.clientWidth > 0 && v.clientHeight > 0);
+  const pool = sized.length ? sized : vids;
+  const target = pool.sort((a, b) =>
+    (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0];
+  if (!target) return {ok: false, reason: 'no_media_element'};
+  const before = target.currentTime;
+  target.currentTime = seconds;
+  return {ok: true, before: Math.round(before * 100) / 100,
+          after: Math.round(target.currentTime * 100) / 100,
+          ready: target.readyState};
+}"""
 # 只把 0 附近当作「回到开头」的落点；与 Worker 的 seek 判据同源
 AT_START = AT_START_SECONDS
 # 每条策略前先把位置推到该门槛之上，否则「本来就在开头」会伪装成成功

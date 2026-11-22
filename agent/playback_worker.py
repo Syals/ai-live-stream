@@ -73,11 +73,13 @@ from playback_transitions import (
     VERDICT_SAME_PAUSED,
     VERDICT_SAME_PLAYING,
     VERDICT_SEEK_BACK,
+    VERDICT_SERIES_CHANGED_AT_END,
     VERDICT_STALLED_WINDOW,
     VERDICT_TRANSITION_PENDING,
     Derivation,
     TransitionCaps,
     TickObservation,
+    coordinates_adjacent,
     derive,
 )
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
@@ -152,12 +154,13 @@ PAUSE_TOO_LONG_SECONDS = 300.0
 # （Downloads/3 13:44 实测：4 轮全 pending → page_navigated）。
 TRANSITION_PENDING_MAX_ATTEMPTS = 20
 TRANSITION_PENDING_POLL_MS = 1_500
-# 推导层「内容转移」判定的集合（分派入口用）：接管三种 + 换片；episode_complete
-# 是同内容的片尾，不在此集合。内容转移的判定与顺序见 playback_transitions.derive。
+# 推导层「内容转移」判定的集合（分派入口用）：接管三种 + 换片 + 季末换剧；
+# episode_complete 是同内容的片尾，不在此集合。判定与顺序见 playback_transitions.derive。
 _CONTENT_TRANSITION_VERDICTS = (
     VERDICT_EPISODE_ADVANCED,
     VERDICT_EPISODE_ADVANCED_BY_COORDINATES,
     VERDICT_EPISODE_REPLACED_HEAD,
+    VERDICT_SERIES_CHANGED_AT_END,
     VERDICT_CONTENT_REPLACED_MID,
 )
 # 升级 playback_stalled 前复核：等这么久再读一次位置（给真实播放留出可观测的推进量），
@@ -204,6 +207,12 @@ SEEK_SETTLE_MS = 1_500
 # 不成立就再钉一次。
 SEEK_PAUSE_CONFIRM_ATTEMPTS = 3
 SEEK_PAUSE_CONFIRM_POLL_MS = 400
+# 恢复播放的“第二向”校验：`paused=false` 只代表元素自己承认在播，站点控制器仍可能
+# 把播放压回（Disney+ pbx 实测：元素 `play()` 被压回、媒体实际不动）。所以恢复之后
+# 必须再看到位置真的往前走才算数。预算 6 秒 / 0.6 秒一拍：非单调站点（Disney+）
+# 按 `progress_min_seconds`（2 秒）判推进，预算过短会把门控刷新当停滞。
+RESUME_ADVANCE_SECONDS = 6.0
+RESUME_ADVANCE_POLL_MS = 600
 # 落点容差（秒）：判据还要把「松开进度条之后已经流走的时间」加回来——有的机制会自己
 # 起播（HBO 点 restart_button 立即播、Netflix 机制内主动恢复播放），播放态位置按 1.00x
 # 在走，不加会假失败。值本身只覆盖「暂停态下从未拖动过」的那一段：真实拖动落点实测
@@ -212,6 +221,12 @@ SEEK_PAUSE_CONFIRM_POLL_MS = 400
 # 旧值 15 秒是给「先拖后暂停」时代的读取漂移留的（当时正常落点被读成 2.62 秒），
 # 顺序改成暂停在 seek 之前后漂移已不存在，15 秒会把 8-14 秒的错起点也当开头。
 SEEK_LANDING_TOLERANCE_SECONDS = 5.0
+# 录制文件命名的季号兜底：宿主按 `<名>_T%d_E%d` 拼文件名（实测 MFC 宿主二进制里的
+# `%s_T%d_E%d`），没有「未知」表示 —— 缺失就写 0。所以事件载荷里的季号读不到时
+# 统一兜底 1（只影响命名标签），集号不做兜底。内部锚点与审计里的读数仍保留诚实的
+# null：Disney+ 实测标题栏写成 `13: E11 …`（省略了季号的 `T` 前缀），那个 13 确实是
+# 季号，但按用户决定（2026-11-22）不解析它，统一按 T1 命名。
+EPISODE_NAMING_SEASON_FALLBACK = 1
 # 推进等待期间的补恢复次数：Prime 的站点控制器会把程序化 play() 重新按回暂停
 # （实测 resume 报 ok 后 19 个采样全部 paused=true）；有界补推，耗尽后交给原有的
 # playback_did_not_advance 错误，而不是无限等人工。
@@ -408,6 +423,16 @@ def _subtitle_only_notice(text: str | None) -> bool:
     仍走播放侧证据判据。
     """
     return bool(text) and bool(SUBTITLE_ONLY_NOTICE_RE.match(text.strip()))
+
+
+def _normalized_series(title: str) -> str:
+    """剧名归一：压缩空白 + casefold。
+
+    只用于**相等性**比较（不解析语义、不拆词）：落地剧名校验要容忍大小写/空白
+    差异，但不能容忍“另一部剧”。测试见 ``tests/test_playback_worker_protocol.py``
+    的 Netflix 落地用例。
+    """
+    return " ".join(title.split()).casefold()
 
 
 class PlaybackWorker:
@@ -1874,11 +1899,9 @@ class PlaybackWorker:
         page_only = provider.identify_selection is not None
         try:
             started = self._wait_for_advance(page, page_only=page_only)
-            # 「在播的不是正片」门（2026-11-15 事故）：infoblock 预告/广告拼播的
-            # ``<video>`` 是有限短时长（实测 44 秒且跨拍增长），而正片 MSE 时长恒
-            # null——有限短时长一律不是正片。报独立的 ``content_not_feature``，
-            # 不能让 from_start 走到 seek 才报误导性的 ``start_from_beginning_failed``
-            # （resume 同样不该监控预告循环）。仅装配了时长帽的站点启用。
+            # 「在播的不是正片」门：仅装配了时长帽的站点启用。Disney+ 已撤销
+            # （元素 duration 是 MSE 分段、不是整集，见 providers 的注释）；
+            # 有限分段时长不再被当成预告拒掉。
             promo_limit = provider.promo_max_duration_seconds
             if promo_limit is not None:
                 started_feature = provider.feature_state(started)
@@ -1931,12 +1954,19 @@ class PlaybackWorker:
                                                if "mechanism_detail" in settle else {}),
                                             "landed_at_start": settle["landed_at_start"],
                                             "after_seek_position": settle["after_seek_position"],
+                                            # 落点判据用的是哪个读数：站点 ARIA 滑块 vs 元素时钟。
+                                            # Disney+ 的元素时钟与画面脱节，不写出这一项就分不清
+                                            # 「真的回到开头」与「拿错钟凑巧放行」。
+                                            "position_for_landing": settle.get("position_for_landing"),
+                                            "position_source": settle.get("position_source"),
+                                            "site_landing": settle.get("site_landing"),
                                             "paused_before_wait": settle["paused_before_wait"],
                                             "controls_hidden": settle["controls_hidden"],
                                             "controls_fade_seconds": settle["controls_fade_seconds"],
                                             "pause_mechanism": settle["pause_mechanism"],
                                             "resumed": settle["resumed"],
                                             "resume_mechanism": settle["resume_mechanism"],
+                                            "resume_advance": settle.get("resume_advance"),
                                             "resume_fallback_reason": settle["resume_fallback_reason"],
                                             "resumed_controls_hidden": settle["resumed_controls_hidden"],
                                             "resumed_controls_fade_seconds": settle["resumed_controls_fade_seconds"]}}
@@ -1971,7 +2001,30 @@ class PlaybackWorker:
         self.sample_interval_seconds = interval
         self.detail_url = selected_detail_url
         self.target_url = started.get("url")
-        self.last_position = provider.time_of(started)
+        # 起播基线必须和监控后的观测同源：Disney+ 的元素位置/时长是 MSE 分段级，
+        # 站点进度条才是内容值。上一集的基线（尤其接近片尾的 last_position/duration）
+        # 如果带进新一集，首拍就会被判「换内容 + 已到尾」再次 ended。
+        site = self._content_progress(page, reveal=True)
+        site_seconds = site.get("seconds") if site and site.get("mounted") else None
+        site_maximum = site.get("max_seconds") if site and site.get("mounted") else None
+        if site_seconds is not None and isinstance(site_seconds, (int, float)) \
+                and not isinstance(site_seconds, bool):
+            content_position: float | None = round(float(site_seconds), 2)
+        elif provider.landing_position is not None:
+            content_position = None
+        else:
+            content_position = provider.time_of(started)
+        if site_maximum is not None and isinstance(site_maximum, (int, float)) \
+                and not isinstance(site_maximum, bool):
+            content_duration: float | None = float(site_maximum)
+        elif provider.landing_position is not None:
+            content_duration = None
+        else:
+            content_duration = provider.duration_of(feature)
+        self.last_position = content_position
+        # last_position 的 setter 只抬不降，best 要显式重立，否则上一集的高位会
+        # 一直压着门控推进判定。
+        self.record.best_position = content_position
         self.started_episode_label = action.get("label")
         self.started_episode_entry_url = self._selection_anchor(selection)
         self.paused_head_samples = 0
@@ -1981,7 +2034,7 @@ class PlaybackWorker:
         self.record.paused_since = None
         self.end_candidate = None
         self.end_candidate_exhausted = False
-        self.last_duration = provider.duration_of(feature)
+        self.last_duration = content_duration
         # 内容身份基线：站点自己切集时它会变（无缝连播），片尾判据靠它（见 monitor_tick）
         self.content_id = provider.content_identity(started) if provider.content_identity else None
         # 起播基线坐标（aws 用 selection 零页面开销，其余零动作读页面；失败 None 不阻断启动）
@@ -2086,12 +2139,30 @@ class PlaybackWorker:
             after_seek_position = self.provider.time_of(after_seek)
             paused = paused_of_state(self.provider, after_seek)
         elapsed_since_seek = time.monotonic() - seeked_at
+        # 落点读数：声明了 ``landing_position`` 的站点用站点自己的内容位置（Disney+ 的
+        # 元素 currentTime 是每个 MSE 源自己的时钟：站点 0:01 时读数 ≈24 秒，
+        # 12:36 时也是 ≈24 秒），**不**回退元素时钟；读不到就不算成功（不把未知当成功）。
+        site_landing: dict[str, Any] | None = None
+        if self.provider.landing_position is not None:
+            site_landing = self.provider.landing_position(page)
+            site_seconds = (site_landing or {}).get("seconds")
+            position_for_landing = site_seconds if isinstance(site_seconds, (int, float)) \
+                and not isinstance(site_seconds, bool) else None
+            position_source = "site_progress_bar" if position_for_landing is not None \
+                else "site_progress_bar_unreadable"
+        else:
+            position_for_landing = after_seek_position
+            position_source = "element_clock"
         landed_at_start = not self.provider.snapshot_unreadable(after_seek) \
             and paused is True \
-            and after_seek_position is not None \
-            and after_seek_position <= SEEK_LANDING_TOLERANCE_SECONDS + elapsed_since_seek
+            and position_for_landing is not None \
+            and position_for_landing <= SEEK_LANDING_TOLERANCE_SECONDS + elapsed_since_seek
         evidence = {"seek_result": seek_result, "after_seek": after_seek,
-                    "after_seek_position": after_seek_position, "paused": paused,
+                    "after_seek_position": after_seek_position,
+                    "position_for_landing": position_for_landing,
+                    "position_source": position_source,
+                    "site_landing": site_landing,
+                    "paused": paused,
                     "pause_attempts": pause_attempts, "pause_state": pause_state,
                     "landed_at_start": landed_at_start,
                     "elapsed_since_seek": round(elapsed_since_seek, 2)}
@@ -2135,15 +2206,24 @@ class PlaybackWorker:
         if not controls_hidden:
             self.log(f"playback controls did not fade within "
                      f"{CONTROLS_FADE_TIMEOUT_SECONDS}s; resuming playback anyway")
+        resume_advance: dict[str, Any] | None = None
         if hold_paused:
             resume_state = {"ok": False, "mechanism": "hold_paused"}
             resumed_controls_hidden = None
             resumed_controls_fade_seconds = None
         else:
             resume_state = self._set_seek_playback_state(page, True)
-            if self.provider.id == "netflix" and not resume_state.get("ok"):
+            # 双向校验：`paused=false`（方向一）之外，还要看到位置真的往前走（方向二）。
+            # 旧实现只认方向一，且只有 netflix 会把恢复失败升级成错误——Disney+ 的
+            # `resumed:false` 被写进元数据后监控就带着暂停的正片跑下去（pbx 实测元素
+            # `play()` 会被控制器压回）。读不到位置（`ok=None`）不算失败，保留未知。
+            resume_advance = self._confirm_advancing(page) if resume_state.get("ok") else None
+            resumed_ok = bool(resume_state.get("ok")) and (resume_advance or {}).get("ok") is not False
+            if not resumed_ok and self.provider.id in ("netflix", "disneyplus"):
                 raise CommandError("seek_resume_failed", "Could not resume playback after seeking.",
-                                   {"resume_state": resume_state, "after_seek_position": after_seek_position})
+                                   {"resume_state": resume_state,
+                                    "resume_advance": resume_advance,
+                                    "after_seek_position": after_seek_position})
             # 恢复本身就是最后一次状态变更：Netflix 实测「暂停→播放」的转换必然唤出进度条
             # （~2.2s 后自消，与输入方式无关，tools/probe_netflix_silent_resume.py 矩阵 m1-m12），
             # 所以恢复之后必须再等一次消退；其他站不唤出时这次等待瞬时返回（首拍即不可见）。
@@ -2154,6 +2234,10 @@ class PlaybackWorker:
                 self.log("playback controls did not fade after resuming within "
                          f"{CONTROLS_FADE_TIMEOUT_SECONDS}s; continuing anyway")
         return {"after_seek": after_seek, "after_seek_position": after_seek_position,
+                # 落点读数：站点自己的内容位置（声明了 landing_position 的站点）或元素时钟。
+                "position_for_landing": position_for_landing,
+                "position_source": position_source,
+                "site_landing": site_landing,
                 # 机制名：没拖成但落点达标时由调用方按 already_at_start 记账
                 "mechanism": "already_at_start" if already_at_start
                 else seek_result.get("mechanism"),
@@ -2173,11 +2257,60 @@ class PlaybackWorker:
                 "controls_hidden": controls_hidden,
                 "controls_fade_seconds": controls_fade_seconds,
                 "resumed": resume_state["ok"],
+                "resume_advance": resume_advance,
                 "resume_mechanism": resume_state["mechanism"],
                 "resume_fallback_reason": resume_state.get("quiet_reason"),
                 "resumed_controls_hidden": resumed_controls_hidden,
                 "resumed_controls_fade_seconds": resumed_controls_fade_seconds,
                 "hold_paused": hold_paused}
+
+    def _confirm_advancing(self, page: Page, *,
+                           seconds: float = RESUME_ADVANCE_SECONDS) -> dict[str, Any]:
+        """恢复播放的第二向校验：位置必须真的往前走（零输入、纯轮询）。
+
+        `paused=false` 只是元素自己的说法：站点控制器可以把播放压回（Disney+ pbx 实测
+        元素 `play()` applied=true 而媒体不动），也可能元素在播而画面冻住。所以恢复之后
+        再采一段位置，只有「读到位置 **且** 比基线多走 `progress_min_seconds`（单调站点
+        走任意增量）」才算恢复成立。
+
+        判据与 `_wait_for_advance` 同源，区别只在于：这里**不补按键**（seek 之后任何原生
+        输入都可能被控制器拿来重同步）且预算短（6 秒）。读不到位置不算“失败”也不算“成功”：
+        `ok=None` + `reason=position_unreadable`，由调用方保留未知语义。
+        """
+        provider = self.provider
+        started_at = time.monotonic()
+        # 采样次数上限与墙钟预算同时生效：离线骨架的 wait_for_timeout 是空操作，
+        # 只按墙钟判会空转满预算（全套测试从 47s 涨到 156s）。
+        attempts = max(2, int(seconds / (RESUME_ADVANCE_POLL_MS / 1000.0)) + 1)
+        first: float | None = None
+        last: float | None = None
+        paused: bool | None = None
+        samples: list[dict[str, Any]] = []
+        for attempt in range(1, attempts + 1):
+            state = provider.read_state(page)
+            position = provider.time_of(state) if state is not None else None
+            paused = paused_of_state(provider, state) if state is not None else None
+            samples.append({"t": position, "paused": paused})
+            if position is not None:
+                last = position
+                if first is None:
+                    first = position
+                need = first + (0.05 if provider.monotonic_position
+                                else provider.progress_min_seconds)
+                if position >= need and paused is False:
+                    return {"ok": True, "first": first, "last": position,
+                            "samples": samples, "reason": None,
+                            "elapsed_seconds": round(time.monotonic() - started_at, 2)}
+            if attempt >= attempts or time.monotonic() - started_at >= seconds:
+                break
+            page.wait_for_timeout(RESUME_ADVANCE_POLL_MS)
+        if first is None:
+            reason = "position_unreadable"
+        else:
+            reason = "still_paused" if paused is True else "not_advancing"
+        return {"ok": None if first is None else False, "first": first, "last": last,
+                "samples": samples, "reason": reason,
+                "elapsed_seconds": round(time.monotonic() - started_at, 2)}
 
     def _set_seek_playback_state(self, page: Page, want_playing: bool) -> dict[str, Any]:
         if self.provider.id == "netflix":
@@ -2615,6 +2748,14 @@ class PlaybackWorker:
                 fresh = provider.read_state(page)
                 fresh_feature = provider.feature_state(fresh)
                 fresh_t = provider.time_of(fresh)
+                if provider.landing_position is not None:
+                    # 位置是站点内容位置；复核也必须用同一时钟（元素 t 是分段内时间，
+                    # 直接比会把冻结的站点误判成「在推进」）。复核是罕见路径，允许 reveal。
+                    site = self._content_progress(page, reveal=True)
+                    if site is not None and site.get("mounted"):
+                        seconds = site.get("seconds")
+                        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+                            fresh_t = round(float(seconds), 2)
                 if (fresh_feature is not None and not fresh_feature.get("paused")
                         and fresh_t is not None
                         and fresh_t > position + STALL_CONFIRM_PROGRESS_SECONDS):
@@ -2643,27 +2784,80 @@ class PlaybackWorker:
             progress_min_seconds=provider.progress_min_seconds,
             stall_window_seconds=provider.stall_window_seconds,
             promo_max_duration_seconds=provider.promo_max_duration_seconds,
+            identity_change_confirms_advance=provider.identity_change_confirms_advance,
+            series_identity=provider.series_identity,
         )
 
     def _project_observation(self, page: Page,
                              snapshot: dict[str, Any] | None) -> TickObservation:
-        """快照 → 归一化观察；vod_now 由挂起确认循环按需补，快判恒 None。"""
+        """快照 → 归一化观察；vod_now 由挂起确认循环按需补，快判恒 None。
+
+        Disney+ 等声明了 ``landing_position`` 的站点：元素 ``currentTime``/``duration``
+        是 MSE 分段级（实测 25-68 秒、随分段追加增长），**不能**当内容位置/整集时长。
+        这里读站点自己的进度条（``aria-valuenow``/``aria-valuemax``）作为内容真值；
+        站点进度读不到时整集时长/元素 ``ended`` 一律不参与内容判定（duration/ended 为
+        None），位置保留元素读数**仅用于“是否在推进/停滞”的活性检测**（元素 t 是分段内
+        时间，源切换时会回退，由 seek_back 重锚）。
+        """
         provider = self.provider
         feature = provider.feature_state(snapshot)
         identity_of = provider.content_identity
+        position = provider.time_of(snapshot)
+        duration = provider.duration_of(feature) if feature is not None else None
+        site = self._content_progress(page)
+        if provider.landing_position is not None:
+            if site is not None and site.get("mounted"):
+                seconds = site.get("seconds")
+                maximum = site.get("max_seconds")
+                if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+                    position = round(float(seconds), 2)
+                if isinstance(maximum, (int, float)) and not isinstance(maximum, bool):
+                    duration = float(maximum)
+                self.debug("content_progress", source="site_progress_bar",
+                           seconds=position, max_seconds=duration,
+                           text=site.get("text"), attempts=site.get("attempts"))
+            else:
+                # 控件收回/唤起失败：内容时长未知，不参与任何内容判定；位置保留元素
+                # 读数只为活性检测（不含内容语义）。
+                duration = None
+                self.debug("content_progress", source="site_progress_bar",
+                           found=site.get("found") if site else False,
+                           mounted=False,
+                           error=(site or {}).get("error"))
         return TickObservation(
             host_ok=host_belongs_to(provider, page.url),
             readable=not provider.snapshot_unreadable(snapshot),
             identity=identity_of(snapshot) if identity_of is not None else None,
-            position=provider.time_of(snapshot),
-            duration=provider.duration_of(feature) if feature is not None else None,
+            position=position,
+            duration=duration,
             paused=feature.get("paused") if feature is not None else None,
-            ended=feature.get("ended") if feature is not None else None,
+            # 站点进度为内容真值时，元素的 ended 是**分段结束**标记（实测
+            # 21.76/21.76 的 segment 末尾就会 ended=true），不能当整集片尾。
+            ended=(None if provider.landing_position is not None
+                   else (feature.get("ended") if feature is not None else None)),
             size=feature.get("size") if feature is not None else None,
             feature_present=feature is not None,
             vod_now=None,
             now=time.monotonic(),
         )
+
+    def _content_progress(self, page: Page, *, reveal: bool = False) -> dict[str, Any] | None:
+        """站点自己的内容进度（Disney+：进度条 ARIA 滑块）；不支持/读不到返回 None。
+
+        ``reveal=False``（监控逐拍）用 no-reveal 读取，不把控件条反复唤到画面上；
+        ``reveal=True``（start 基线 / 换集落点 / 停滞复核）才允许一次真实位移。
+        """
+        provider = self.provider
+        read = provider.landing_position
+        if not reveal and provider.content_progress is not None:
+            read = provider.content_progress
+        if read is None:
+            return None
+        try:
+            report = read(page)
+        except Exception:  # noqa: BLE001 — 假页面/上下文销毁一律按读不到处理
+            return None
+        return report if isinstance(report, dict) else None
 
     def _read_vod(self, page: Page) -> VodInfo | None:
         """读当前 VOD 坐标；读取器缺失/抛错（含假页面的非 Playwright 异常）一律
@@ -2695,16 +2889,17 @@ class PlaybackWorker:
         caps = self._transition_caps()
         obs = self._project_observation(page, snapshot)
         derivation = derive(self.record, obs, caps)
-        # 坐标证据优先于位置启发式：换内容判定落定时若双方坐标可读，补 vod_now
-        # 重判一次（换剧/跳集即使新内容在片头也必须中断；同剧邻接即使远离片尾
-        # 也判切集——位置窗口只是坐标读不到时的回退）。
-        if (derivation.verdict in (VERDICT_EPISODE_REPLACED_HEAD,
-                                   VERDICT_CONTENT_REPLACED_MID)
+        # 坐标/剧级证据优先于位置启发式：换内容判定落定时补读 vod_now 重判一次。
+        # 三类判定都要它：replaced_head/content_replaced_mid 靠坐标；identity 轴的
+        # episode_advanced 靠剧名（Disney+ 换剧时季/集号常已收起，只剩 document.title）。
+        if ("content_change" in derivation.evidence
                 and provider.vod_reader is not None
                 and self.record.vod is not None
-                and self.record.vod.coordinates_known()):
+                and (self.record.vod.coordinates_known()
+                     or (caps.series_identity and self.record.vod.series_title))):
             vod = self._read_vod(page)
-            if vod is not None and vod.coordinates_known():
+            if vod is not None and (vod.coordinates_known()
+                                    or (caps.series_identity and vod.series_title)):
                 derivation = derive(self.record, replace(obs, vod_now=vod), caps)
         attempts = 0
         while (derivation.verdict == VERDICT_TRANSITION_PENDING
@@ -2738,6 +2933,12 @@ class PlaybackWorker:
         """内容转移分派：接管三种 → 片尾流程；挂起耗尽/换片 → 中断或清单确认链。"""
         self.record = derivation.record
         verdict = derivation.verdict
+        if verdict == VERDICT_SERIES_CHANGED_AT_END:
+            # 季末/剧末：站点把播放页换成了另一部剧（不是本剧的下一集）。
+            self.debug("transition_series_changed", verdict=verdict,
+                       evidence=derivation.evidence)
+            self._finish_series(snapshot, derivation.evidence)
+            return
         if verdict in (VERDICT_EPISODE_ADVANCED, VERDICT_EPISODE_ADVANCED_BY_COORDINATES,
                        VERDICT_EPISODE_REPLACED_HEAD):
             self.debug("transition_takeover", verdict=verdict,
@@ -2749,6 +2950,15 @@ class PlaybackWorker:
             # aws：URL 不随集变，时长漂移的换内容交季页清单确认链（语义更强）
             self._recover_swapped_episode(snapshot, position=obs.position,
                                           duration=obs.duration)
+            return
+        series = derivation.evidence.get("series") or {}
+        if (verdict == VERDICT_CONTENT_REPLACED_MID and axis == "identity"
+                and series.get("different")):
+            # 换到另一部剧且旧内容不在片尾窗口：不是站点连播（人工换片等）。
+            # 不能按 page_navigated 自动重试——恢复目标指向旧集，重试只会反复重录上一集；
+            # 走既有的「换内容无法确认」契约：停监控 + 人工事件 + 挡住下一次 start。
+            self._content_change_manual(snapshot, position=obs.position,
+                                        duration=obs.duration, confirm=derivation.evidence)
             return
         current = obs.identity if obs.identity is not None else self._page_content_id(page)
         self._escalate("page_navigated", {
@@ -2771,10 +2981,10 @@ class PlaybackWorker:
             self._emit_observation("playback_heartbeat", None, "page_navigating")
             return False
         if verdict == VERDICT_PROMO_PLAYING:
-            # 在播的换成了/落在了预告或广告拼播上（有限短时长，启动门本应拦住；
-            # 监控中途才出现即内容已被替换）。这不是停滞也不是片尾——硬分类交人工；
-            # 不走 _escalate：恢复目标指向旧集，宿主自动重试只会重播已不在播的内容
-            # （与 content_changed_unconfirmed 同一取舍）。
+            # 仅装配了 promo 时长帽的站点会判到这里；Disney+ 已撤销该判据
+            # （元素 duration 是 MSE 分段，不是整集，见 providers 的注释）。
+            # 保留分支供未来站点使用；不走 _escalate：恢复目标指向旧内容，
+            # 宿主自动重试只会重播旧内容（与 content_changed_unconfirmed 同一取舍）。
             self.monitoring = False
             self.next_sample_at = None
             self.state = WorkerState.ENDED
@@ -3003,8 +3213,24 @@ class PlaybackWorker:
         if provider.snapshot_unreadable(after):
             # 读不到不代表失败（页面正在重载），但必须显式说明，不能默认成功。
             landed: bool | None = None
+            position_for_landing: float | None = None
+            position_source = "unreadable"
+            site_landing: dict[str, Any] | None = None
+        elif provider.landing_position is not None:
+            # 站点自己的内容位置（元素时钟与画面脱节的站点）：不拿元素时钟当落点。
+            site_landing = provider.landing_position(page)
+            site_seconds = (site_landing or {}).get("seconds")
+            position_for_landing = site_seconds if isinstance(site_seconds, (int, float)) \
+                and not isinstance(site_seconds, bool) else None
+            position_source = "site_progress_bar" if position_for_landing is not None \
+                else "site_progress_bar_unreadable"
+            landed = (None if position_for_landing is None
+                      else position_for_landing <= AT_START_SECONDS)
         else:
+            position_for_landing = after_t
+            position_source = "element_clock"
             landed = after_t is not None and after_t <= AT_START_SECONDS
+            site_landing = None
 
         if landed:
             self.last_position = after_t
@@ -3050,6 +3276,9 @@ class PlaybackWorker:
                         or ((resume_state is None or resume_state.get("ok"))
                             and (restore_pause_state is None or restore_pause_state.get("ok"))))),
             "landed_at_start": landed,
+            "position_for_landing": position_for_landing,
+            "position_source": position_source,
+            "site_landing": site_landing,
             "before_t": before_t,
             "after_t": after_t,
             "duration": before_duration,
@@ -3200,6 +3429,17 @@ class PlaybackWorker:
                 "The feature player did not confirm playing after the resume action.",
                 {"before_paused": before_paused, "mechanism": resume_state["mechanism"]},
             )
+        # 第二向：`paused=false` 只代表元素承认在播，站点控制器仍可能把播放压回
+        # （Disney+ pbx 实测元素 play() applied=true 且媒体不动）。放行前必须看到位置
+        # 真的在推进；读不到位置（ok=None）不判失败，但证据里要能看出这是未知。
+        resume_advance = self._confirm_advancing(page)
+        if resume_advance.get("ok") is False:
+            raise CommandError(
+                "resume_not_confirmed",
+                "The feature player reported playing but its position did not advance.",
+                {"before_paused": before_paused, "mechanism": resume_state["mechanism"],
+                 "resume_advance": resume_advance},
+            )
         resumed_fade_started_at = time.monotonic()
         resumed_controls_hidden = provider.wait_controls_hidden(page)
         resumed_controls_fade_seconds = round(time.monotonic() - resumed_fade_started_at, 2)
@@ -3214,6 +3454,7 @@ class PlaybackWorker:
         self.event("playback_resumed_by_host", before_paused=before_paused,
                    position_seconds=position_seconds,
                    mechanism=resume_state["mechanism"],
+                   resume_advance=resume_advance,
                    resumed_controls_hidden=resumed_controls_hidden,
                    resumed_controls_fade_seconds=resumed_controls_fade_seconds)
         return {
@@ -3528,24 +3769,35 @@ class PlaybackWorker:
     def _episode_payload(self, landed: dict[str, Any]) -> dict[str, Any]:
         """就绪事件的公共字段：集身份 + 暂停位置 + 通用播放元数据。
 
-        ``episode`` 保持历史形状（季/集号读不到就省略键，Netflix 只有 ``detail_id``）；
+        ``episode`` 保持历史键序与形状（季/集号读不到就省略键，Netflix 只有 ``detail_id``；
+        例外只有季号的命名兜底，见下）；
         ``media`` 是四站同形状的描述性元数据（固定键、未知为 null），归一化在
         ``media_metadata.normalize_media``：站点模块给原文，worker 用锚点与落地时长兜底。
+
+        **季号读不到时在载荷里兜底 1**（`EPISODE_NAMING_SEASON_FALLBACK`）：宿主的录制
+        文件名是 `<名>_T%d_E%d`，没有「未知」表示（D:/look 19 条事件全成了 `T0_E0`）。
+        这是**命名标签**，不是身份断言 —— 内部锚点、审计与 ``monitor_started.vod`` 仍
+        保留 null，读不到的集号也不兜底（不把 0 当真实集号）。
         """
         anchor = self._episode_state().anchor
         if anchor is None or not anchor.get("detail_id"):
             raise CommandError("episode_identity_unknown", "No episode anchor is recorded.")
+        season = anchor.get("season")
+        if season is None:
+            season = EPISODE_NAMING_SEASON_FALLBACK
         payload: dict[str, Any] = {
             "provider": self.provider.id,
-            "episode": {key: anchor[key] for key in ("season", "episode", "detail_id")
-                        if anchor.get(key) is not None},
+            "episode": {key: value for key, value in
+                        (("season", season), ("episode", anchor.get("episode")),
+                         ("detail_id", anchor.get("detail_id")))
+                        if value is not None},
         }
         if landed.get("position_seconds") is not None:
             payload["position_seconds"] = landed["position_seconds"]
         payload["media"] = normalize_media(
             landed.get("media"),
             content_id=anchor.get("detail_id"),
-            season=anchor.get("season"),
+            season=season,
             episode=anchor.get("episode"),
             duration_seconds=landed.get("duration_seconds"),
             source="episode_anchor",
@@ -3563,12 +3815,16 @@ class PlaybackWorker:
             cancelled=self.cancel_requested.is_set,
         )
 
-    def _finish_episode(self, snapshot: dict[str, Any] | None) -> None:
-        """片尾收口：先按原语义发 playback_ended，再在内部把下一集备好。
+    def _finish_episode(self, snapshot: dict[str, Any] | None, *,
+                        advance: bool = True) -> None:
+        """片尾收口：先按原语义发 playback_ended，默认再把下一集备好。
 
         切集是内部行为（没有对外命令）：宿主只消费事件并 stop/start，下一集由站点
         模块（`Provider.episodes`）切过去并暂停在起点，随后发 next_episode_ready；
         下一次 monitor/start 直接续播即可。
+
+        ``advance=False`` 只给 ``_finish_series``（站点播的是另一部剧，本剧没有
+        下一集）：本集照常收口，但绝不能把别的剧当下一集录下来。
         """
         self.monitoring = False
         self.next_sample_at = None
@@ -3579,7 +3835,58 @@ class PlaybackWorker:
         if self._handles_episode_flow():
             self._episode_state().note_episode_ended()
         self._emit_observation("playback_ended", snapshot, "ended")
-        self._prepare_next_episode()
+        if advance:
+            self._prepare_next_episode()
+
+    def _finish_series(self, snapshot: dict[str, Any] | None,
+                       evidence: dict[str, Any]) -> None:
+        """季末/剧末：站点自己把播放页换成了另一部剧，本剧没有下一集。
+
+        与 ``_finish_episode`` 的区别只有一处：**不切集**。站点换来的内容不是本剧的
+        下一集，把它当下一集会录错片（2026-11-22 ``D:/look``：The Beauty S1E11
+        播完，站点自动播 American Horror Story，宿主录成了 ``23_T0_E0``）。
+        事件面与「页面没有下一集控件」一致：``playback_ended`` +
+        ``next_episode_missing{reason=no_next_episode}``，宿主按既有契约停机；
+        后续 monitor/start 也原样报同一个错误码，不静默重播上一集。
+        """
+        previous_series = (self.record.vod.series_title
+                           if self.record.vod is not None else None)
+        series_evidence = evidence.get("series") or {}
+        next_series = series_evidence.get("new_series")
+        if next_series is None:
+            # 坐标证据路径（relation=different_series）没有 series 片段
+            coordinates = evidence.get("coordinates") or {}
+            next_series = (coordinates.get("new") or {}).get("series")
+        self._finish_episode(snapshot, advance=False)
+        landing: dict[str, Any] = {}
+        page = self.page
+        if page is not None and not page.is_closed():
+            # 站点已经在别的剧上自动播放：best-effort 暂停，别让它继续播下去。
+            # 这里不是落地暂停（那个仍要求读到正片），只求「不再有未静音的播放」。
+            try:
+                self._pause_feature(page, best_effort=True)
+            except (CommandError, PlaywrightError) as exc:
+                landing["pause_error"] = exc.__class__.__name__
+            landing["url"] = safe_url(page.url)
+            try:
+                landed_id = self._page_content_id(page)
+            except PlaywrightError:
+                # 换剧刚发生，页面可能还在导航：证据缺失不能把收口路径变成第二次故障。
+                landed_id = None
+            if landed_id:
+                landing["detail_id"] = landed_id
+        details = {
+            "series_title": previous_series,
+            "next_series_title": next_series,
+            "landed": landing,
+            "last_position": self.last_position,
+            "last_duration": self.last_duration,
+            "content_id": self.content_id,
+            "evidence": evidence,
+        }
+        self._episode_state().note_blocked("no_next_episode", details)
+        self._manual_intervention("no_next_episode",
+                                  event_name="next_episode_missing", **details)
 
     def _prepare_next_episode(self) -> None:
         """片尾那一拍就切集：成功则下一集已就绪并暂停在起点。"""
@@ -3672,6 +3979,7 @@ class PlaybackWorker:
                 started_label=getattr(self, "started_episode_label", None),
                 current_entry_url=getattr(self, "started_episode_entry_url", None),
             )
+            self._verify_landed_series(landed)
         except CommandError as exc:
             self._audit_episode_lifecycle("episode_advance_failed", advance_id=advance_id,
                        session_id=self.session_id, code=exc.code, details=exc.details)
@@ -3699,8 +4007,27 @@ class PlaybackWorker:
                    url=safe_url(page.url), mechanism=landed.get("mechanism"),
                    clicked=landed.get("clicked"), range=landed.get("range"),
                    range_note=landed.get("range_note"),
-                   inventory=landed.get("inventory"))
-        if landed.get("duration_seconds") is None:
+                   inventory=landed.get("inventory"),
+                   # 落地坐标读数的证据：读不到季集时靠它区分「标题栏没挂载」
+                   # 与「读到了但解析不出」（D:/look 19 条全 null 时日志里看不出原因）
+                   vod=landed.get("vod"), vod_evidence=landed.get("vod_evidence"))
+        # 元素位置/时长是分段级：落地事件的内容位置与整集时长只能取站点进度条。
+        # 站点进度读不到时对于这类站点必须留 None（事件省略该键），不能拿元素
+        # 分段值冒充整集；其他站点保持原行为。换集落点是一次事件，允许 reveal。
+        site = self._content_progress(page, reveal=True)
+        site_read = site is not None and bool(site.get("mounted"))
+        if site_read:
+            seconds = site.get("seconds")
+            maximum = site.get("max_seconds")
+            if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+                landed["position_seconds"] = round(float(seconds), 2)
+            if isinstance(maximum, (int, float)) and not isinstance(maximum, bool):
+                landed["duration_seconds"] = float(maximum)
+        if self.provider.landing_position is not None:
+            if not site_read:
+                landed["position_seconds"] = None
+                landed["duration_seconds"] = None
+        elif landed.get("duration_seconds") is None:
             landed["duration_seconds"] = self._episode_duration(page)
         self._episode_state().note_advanced(landed["anchor"], paused=pause_at_start)
         # 新集的锚点就是下一次片尾的「刚播完的集」：不刷新的话连切两集会拿旧集推导
@@ -3715,6 +4042,66 @@ class PlaybackWorker:
             self.event("next_episode_ready", **self._episode_payload(landed))
         return landed
 
+    def _verify_landed_series(self, landed: dict[str, Any]) -> None:
+        """落地校验（第二道网）：站点换来的内容必须还是同一部剧。
+
+        只在声明了 ``landed_series_check`` 的站点启用：
+
+        - ``disneyplus``：剧名来自 ``document.title``。实机（2026-11-22 ``D:/look``）：
+          The Beauty S1E11 播完，站点自动跳到 American Horror Story；判定层若没读到
+          剧名，这里用落地读到的 ``media.series_title`` 拦住，不发 next_episode_ready。
+        - ``netflix``：剧名来自元数据树 ``video.title``。实机（2026-11-22，
+          ``tools/probe_netflix_series_title.py``）：同剧连续 3 集、控件收回/唤出
+          两种状态共 12 次读数逐字一致；零动作 9/9 可读；API 与 DOM 前缀 8/8 相同。
+
+        判定顺序：剧名归一化后相同 ⇒ 放行；不同时看坐标——**坐标邻接（同季 E+1 /
+        跨季首集）就信坐标**，剧名装饰差异不能把正常下一集误判成换剧；坐标读不到或
+        非邻接才按 ``no_next_episode`` 收口。任一侧剧名读不到也放行（未知 ≠ 换剧）。
+        站点模块此时已按 ``pause`` 把新内容暂停在起点。
+        """
+        if not self.provider.landed_series_check:
+            return
+        previous = self.record.vod.series_title if self.record.vod is not None else None
+        media_raw = landed.get("media")
+        media = media_raw if isinstance(media_raw, dict) else {}
+        current = media.get("series_title")
+        if not isinstance(previous, str) or not previous.strip():
+            return
+        if not isinstance(current, str) or not current.strip():
+            return
+        if _normalized_series(previous) == _normalized_series(current):
+            return
+        anchor_raw = landed.get("anchor")
+        anchor = anchor_raw if isinstance(anchor_raw, dict) else {}
+        old_season = self.record.vod.season if self.record.vod is not None else None
+        old_episode = self.record.vod.episode if self.record.vod is not None else None
+        new_season = anchor.get("season")
+        if new_season is None:
+            new_season = media.get("season")
+        new_episode = anchor.get("episode")
+        if new_episode is None:
+            new_episode = media.get("episode")
+        adjacent = coordinates_adjacent(old_season, old_episode,
+                                         new_season, new_episode)
+        if adjacent is True:
+            # 坐标已证明是下一集：剧名差异按装饰噪音处理，不拦。
+            return
+        raise CommandError(
+            "no_next_episode",
+            "The next content belongs to a different series.",
+            {"expected_series_title": previous,
+             "landed_series_title": current,
+             "expected_series_key": _normalized_series(previous),
+             "landed_series_key": _normalized_series(current),
+             "expected_detail_id": self.content_id,
+             "landed_detail_id": anchor.get("detail_id"),
+             "expected_coordinates": [old_season, old_episode],
+             "landed_coordinates": [new_season, new_episode],
+             "coordinates_adjacent": adjacent,
+             "landed_entry_url": safe_url(str(anchor.get("entry_url") or "")) or None,
+             "mechanism": landed.get("mechanism")},
+        )
+
     def _page_content_id(self, page: Page) -> str | None:
         """当前页面的内容身份（仅声明了 ``content_identity`` 的站点，如 Netflix）。"""
         identity_of = self.provider.content_identity
@@ -3726,8 +4113,8 @@ class PlaybackWorker:
         """刚落地的这一集时长（秒）；读不到返回 None（不填 0）。
 
         站点字段名不同（Prime ``dur`` / media 探针 ``duration``），统一经
-        ``provider.duration_of`` 抹平。Disney+ 的 MSE 流实测 ``duration`` 恒为 null，
-        所以那里这条永远是 null —— 契约允许，别当失败。
+        ``provider.duration_of`` 抹平。Disney+ 这里是**元素分段时长**，不是整集；
+        worker 在 ``_advance_episode`` 会用站点进度条的 ``aria-valuemax`` 覆盖。
         """
         try:
             state = self.provider.read_state(page)
@@ -3846,9 +4233,9 @@ class PlaybackWorker:
         两条判据：
 
         - **已知时长**（Prime / Netflix / HBO）：上一拍位置在片尾窗口内；
-        - **时长读不到的非单调站点**（Disney+ 的 MSE 流 ``duration`` 恒为 null）：
-          新内容从片头起播（位置 ≤ ``EPISODE_START_WINDOW_SECONDS``）就是“播放器换了
-          一条内容”的播放侧签名。它无法区分“站点自动连播”与“用户手动换片”——
+        - **时长读不到的非单调站点**（Disney+ 的元素 ``duration`` 是 MSE 分段、
+          整集时长在站点进度条）：新内容从片头起播（位置 ≤
+          ``EPISODE_START_WINDOW_SECONDS``）就是“播放器换了一条内容”的播放侧签名。它无法区分“站点自动连播”与“用户手动换片”——
           后者的代价是被当成切集接管（暂停在新内容起点并发 ``next_episode_ready``），
           而按旧逻辑会升级成 ``page_navigated`` 中断并由恢复流程导航回**已播完的那一集**。
         """

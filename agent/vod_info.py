@@ -6,8 +6,9 @@ hero 比对），而不是位置/时长启发式。本模块只定义契约与�
 在各自模块里：
 
 - ``aws_vod.read_vod``        包装 pv_episodes 既有清单/hero/identify（已实测）
-- ``netflix_vod.read_vod``    video-title 解析 + appContext 播放器元数据（待实机）
-- ``disneyplus_vod.read_vod`` React fiber 播放器对象 + DOM（待实机）
+- ``netflix_vod.read_vod``    video-title 解析 + appContext 播放器元数据（已实机）
+- ``disneyplus_vod.read_vod`` 播放器标题栏 ``title-bug`` + DOM 文本 + URL（已实机，
+  季集号只在唤出控件后能看到 → 调用方可传一次 ``reveal``；默认仍零动作）
 
 实现必须遵守的规则（状态机重构只依赖这些保证，不再看站点内部）：
 
