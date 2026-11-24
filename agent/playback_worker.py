@@ -2889,10 +2889,17 @@ class PlaybackWorker:
         caps = self._transition_caps()
         obs = self._project_observation(page, snapshot)
         derivation = derive(self.record, obs, caps)
-        # 坐标/剧级证据优先于位置启发式：换内容判定落定时补读 vod_now 重判一次。
-        # 三类判定都要它：replaced_head/content_replaced_mid 靠坐标；identity 轴的
-        # episode_advanced 靠剧名（Disney+ 换剧时季/集号常已收起，只剩 document.title）。
-        if ("content_change" in derivation.evidence
+        axis = (derivation.evidence.get("content_change") or {}).get("axis")
+        # 坐标/剧级证据优先于位置启发式，但**只补读位置启发式落定的判定**：
+        # replaced_head / content_replaced_mid 靠坐标；identity 轴的 episode_advanced
+        # 靠剧名（Disney+ 换剧时季/集号常已收起，只剩 document.title）。
+        # 时长轴的 episode_advanced 不补读：它由完成证据（旧内容已到片尾）得出，本就不
+        # 需要坐标；而 aws 换集拍仍停在集入口页（`/detail/<集 id>`），顶部主按钮读成刚播完
+        # 那一集（2026-11-23 实机，session aws-8770de2e），把这种陈旧读数当新内容坐标会把
+        # 合法的站点连播翻成 content_replaced_mid，再被确认链判成 content_changed_unconfirmed。
+        if ((derivation.verdict in (VERDICT_EPISODE_REPLACED_HEAD,
+                                    VERDICT_CONTENT_REPLACED_MID)
+             or (axis == "identity" and derivation.verdict == VERDICT_EPISODE_ADVANCED))
                 and provider.vod_reader is not None
                 and self.record.vod is not None
                 and (self.record.vod.coordinates_known()
@@ -4361,14 +4368,16 @@ class PlaybackWorker:
         method = command.get("method")
         lock = getattr(self, "_stop_coordination_lock", None)
         if lock is None:  # Compatibility with lightweight __new__ test workers.
-            if method in ("stop_monitor", "pause_playback", "close_browser", "shutdown"):
+            if method in ("stop_monitor", "reset_monitor", "pause_playback",
+                          "close_browser", "shutdown"):
                 self.cancel_requested.set()
             self.commands.put(item)
             return
         with lock:
             active = self._active_stop
             params = command.get("params", {})
-            controls = ("stop_monitor", "pause_playback", "close_browser", "shutdown")
+            controls = ("stop_monitor", "reset_monitor", "pause_playback",
+                        "close_browser", "shutdown")
             valid = isinstance(params, dict)
             if valid and method in controls and method != "shutdown":
                 requested = params.get("session_id")
@@ -4491,6 +4500,82 @@ class PlaybackWorker:
             return {**self._browser_data(), "was_monitoring": was_monitoring,
                     "keep_browser_open": keep_browser_open}
 
+    def reset_monitor(self, params: dict[str, Any]) -> dict[str, Any]:
+        """人工换内容前的状态重置：停监控、把播放监控状态机清回起点，浏览器与页面保持原样。
+
+        与 ``stop_monitor`` 的区别：**不补做片尾切集**（那会把页面导回旧内容），
+        并且清空本会话的播放状态（待办/基线/锚点/恢复目标）。下一次 ``monitor/start``
+        因此从当前页面重新起录。它是 ``blocked`` 闸唯一的会话内出口：宿主声明“我在人工
+        换内容”，worker 不需要猜；平台自动切内容的场景没人调它，所以仍被原样挡住。
+
+        任何阶段都可调用（``browser_open`` / ``starting`` / ``monitoring`` /
+        ``interrupted_waiting`` / ``ended``）；``starting`` 时会先取消那次 start
+        （与 ``monitor/stop`` 同一套预取消），重复调用幂等。
+        """
+        self._require_context()
+        requested_session = params.get("session_id")
+        if requested_session and requested_session != self.session_id:
+            raise CommandError("unknown_session", "session_id does not match the active browser session.")
+        was_monitoring = self.monitoring or self.state in {
+            WorkerState.STARTING,
+            WorkerState.INTERRUPTED_WAITING,
+        }
+        was_state = _state_name(self.state)
+        episodes = self._episode_state()
+        cleared = {
+            # 被清掉的那条待办：下一次 start 不再报它，证据只能靠这里留
+            "blocked": ({"code": episodes.blocked["code"],
+                         "details": episodes.blocked["details"]}
+                        if episodes.blocked is not None else None),
+            "episode_pending": {"ended": episodes.ended, "prepared": episodes.prepared},
+            "content_id": self.content_id,
+            "detail_url": self.detail_url,
+            "target_url": self.target_url,
+            "season_url": self.season_url,
+        }
+        # 和 stop 一样先置取消标记：进行中的 start 会在下一个检查点退出（start_cancelled），
+        # 否则 reset 与那次 start 会相互覆盖状态
+        self.cancel_requested.set()
+        self.monitoring = False
+        self.next_sample_at = None
+        self._set_overlay_hidden(self.page, False)
+        self.state = WorkerState.BROWSER_OPEN
+        episodes.reset()
+        self.season_url = None
+        self.started_episode_label = None
+        self.started_episode_entry_url = None
+        self.content_id = None
+        self.record = PlaybackRecord()
+        self.end_candidate = None
+        self.end_candidate_exhausted = False
+        self.last_observed_status = None
+        self.last_content_notice = None
+        self.paused_notice_minute = 0
+        self.stall_samples = 0
+        self.last_advance_at = time.monotonic()
+        self.recovery_history = []
+        self.network_failures = []
+        self.detail_url = None
+        self.target_url = None
+        self.fullscreen_restore_attempts = 0
+        # 持久化事实也要清：不放弃恢复目标的话，下一次 start 会按旧中断导航回旧剧
+        cleared["recovery_target"] = self.recovery_store.dismiss_recovery(
+            provider=self.provider.id, viewing_profile=self._viewing_profile())
+        self.recovery_store.clear_monitor()
+        url = None
+        if self.page is not None:
+            try:
+                url = safe_url(self.page.url)
+            except PlaywrightError:
+                # 页面已被人工关掉：证据缺失不能把重置变成半截失败
+                url = None
+        self.debug("monitor_reset", force=True, was_state=was_state,
+                   was_monitoring=was_monitoring, cleared=cleared, url=url)
+        self.event("monitor_reset", was_monitoring=was_monitoring,
+                   was_state=was_state, cleared=cleared)
+        return {**self._browser_data(), "was_monitoring": was_monitoring,
+                "was_state": was_state, "cleared": cleared}
+
     def close_browser(self, params: dict[str, Any]) -> dict[str, Any]:
         """校验 session_id 后关闭浏览器会话并发出 browser_closed 事件。"""
         self._require_context()
@@ -4537,6 +4622,7 @@ class PlaybackWorker:
                 "pause_playback": lambda: self.pause_playback(params),
                 "resume_playback": lambda: self.resume_playback(params),
                 "stop_monitor": lambda: self.stop_monitor(params),
+                "reset_monitor": lambda: self.reset_monitor(params),
                 "close_browser": lambda: self.close_browser(params),
                 "shutdown": self._shutdown_command,
             }

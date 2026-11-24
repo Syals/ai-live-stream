@@ -193,6 +193,38 @@ class RecoveryStore:
             state["last_interruption"] = interruption
             self.save(state)
 
+    def clear_monitor(self) -> None:
+        """清除活跃监控快照（人工换内容后，崩溃审计不应再展示上一轮的观测）。"""
+        with self._lock:
+            state = self.load()
+            state["active_monitor"] = None
+            self.save(state)
+
+    def dismiss_recovery(self, *, provider: str, viewing_profile: str | None) -> dict[str, Any] | None:
+        """放弃本 provider/profile 的待恢复目标（人工换内容）。
+
+        与 ``mark_recovery_succeeded`` 的区别：这里不是“恢复成功”，而是“操作员
+        已经改录别的内容”。状态记 ``dismissed``，``recovery_target`` 因此不再返回它，
+        下一次 ``monitor/start`` 不会把页面导航回旧内容。历史列表保持不动（那是
+        审计流水，不是恢复入口）。返回被放弃的中断副本；没有可放弃的返回 None。
+        """
+        with self._lock:
+            state = self.load()
+            interruption = state.get("last_interruption")
+            if not isinstance(interruption, dict):
+                return None
+            if interruption.get("provider") != provider \
+                    or interruption.get("viewing_profile") != viewing_profile:
+                return None
+            if interruption.get("recovery_status", "pending") not in ("pending", "attempting"):
+                return None
+            dismissed = {**interruption,
+                         "recovery_status": "dismissed",
+                         "recovery_dismissed_at": utc_now()}
+            state["last_interruption"] = dismissed
+            self.save(state)
+            return dismissed
+
     def mark_recovery_succeeded(self, *, provider: str, viewing_profile: str | None) -> None:
         """匹配且状态为 attempting、且非 agent_managed 时才标记 resumed；
         Agent 管理的 incident 其终态只能经 agent_update 写入，避免双写竞争。"""
