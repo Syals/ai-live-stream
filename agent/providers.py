@@ -470,6 +470,8 @@ class Provider:
     # 升级）。aws 实测会在两拍之间把正片收起（2026-11-13 T2 E2：最后一拍离结尾 5.3 秒
     # 仍在播，下一拍播放器已 0x0），旧逻辑只数拍就当 stalled，playback_ended 永不发出。
     end_candidate: bool = False
+    # 时长轴换内容时，旧集达到此比例且新内容从片头起播，才可在固定片尾窗口外接管。
+    end_tail_ratio: float | None = None
 
 
 # 详情页主按钮/集清单是渐进注水的：实测 8s 仍空、15s 才齐，读不到就轮询。
@@ -2002,6 +2004,8 @@ PROVIDERS: dict[str, Provider] = {
                                  feature_of=feature_state),
         # 片尾切集：回季页读清单 → 集入口起播（Prime 的入口形状是 /detail/<id>?autoplay=1）
         episodes=_PRIME_EPISODES,
+        # Prime 可能在元素时长结束前数分钟连播，集入口页的 hero 此时仍可能指旧集。
+        end_tail_ratio=0.9,
         # 播放信息：清单体系收编到 vod_info 契约（hero 语义见 aws_vod 模块头）
         vod_reader=aws_read_vod,
         # 启动前身份确认：先认详情页上的当前选择，再从该集入口重播并核对落地 ID。

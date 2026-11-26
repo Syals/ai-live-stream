@@ -163,6 +163,9 @@ class TransitionCaps:
     aws/netflix 不装配：前者走季页清单确认链，后者的标题原文含集号（不能整串比）。
     """
 
+    end_tail_ratio: float | None = None
+    """时长轴换内容且新内容从片头起播时，允许旧集以播放比例补足完成证据。"""
+
 
 @dataclass(frozen=True)
 class TickObservation:
@@ -418,6 +421,20 @@ def derive(record: PlaybackRecord, obs: TickObservation,
     if completion is not None:
         evidence["completion"] = completion
         return Derivation(VERDICT_EPISODE_ADVANCED, rec, evidence)
+
+    # Prime 的时长轴换集可能早于固定窗口。旧集在尾部且新内容从片头起播时，
+    # 不让详情页可能仍指向旧集的 hero 覆盖这组播放侧证据。
+    if fragment["axis"] == "duration" and caps.end_tail_ratio is not None:
+        old_duration = fragment["was"]  # content_changed 已排除未知时长及占位值
+        if (record.last_position is not None
+                and record.last_position >= old_duration * caps.end_tail_ratio
+                and obs.position is not None and 0 <= obs.position <= caps.start_window):
+            evidence["completion"] = {
+                "last_position": record.last_position, "last_duration": old_duration,
+                "end_tail_ratio": caps.end_tail_ratio,
+                "position": obs.position, "start_window": caps.start_window,
+            }
+            return Derivation(VERDICT_EPISODE_ADVANCED, rec, evidence)
 
     # c. 片头接管（caps.head_start_takeover 且旧集无完成证据——b 已先判）。
     # 「本集确实起播过」的门槛取 last_position > 0 而非 > start_window：

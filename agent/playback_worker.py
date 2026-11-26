@@ -2781,6 +2781,7 @@ class PlaybackWorker:
             has_identity=provider.content_identity is not None,
             monotonic_position=provider.monotonic_position,
             head_start_takeover=provider.head_start_takeover,
+            end_tail_ratio=provider.end_tail_ratio,
             progress_min_seconds=provider.progress_min_seconds,
             stall_window_seconds=provider.stall_window_seconds,
             promo_max_duration_seconds=provider.promo_max_duration_seconds,
