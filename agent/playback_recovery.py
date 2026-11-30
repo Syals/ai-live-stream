@@ -36,16 +36,36 @@ def default_state_path() -> Path:
     return default_runtime_directory() / "playback-recovery.json"
 
 
-def default_debug_log_path() -> Path:
-    """调试日志默认路径：打包成 exe（PyInstaller 等）时与 exe 同目录，便于就地查看；
-    开发态仍写 LOCALAPPDATA 运行目录，避免污染源码树。"""
+# 审计日志的落盘布局：``<根目录>/debug-log/current/<四份日志>``。
+# 段（一次录制从开始到「宿主停录事件」）是保存单元：``current`` 是正在写的那一段，
+# 出事时整目录改名成 ``<北京时间戳>_<事件>[_<会话>]`` 并新建空的 ``current``。
+# 目录名带 ``current`` 这一层的关键理由：路径字符串因此**永不变化**，事件回调分发器
+# 构造时快照的两个路径、``/v1/debug`` 报出的路径都不需要跨线程同步。
+LOG_DIRNAME = "debug-log"
+LOG_CURRENT_DIRNAME = "current"
+
+
+def default_log_root() -> Path:
+    """审计日志根目录（``<运行目录>/debug-log``）。
+
+    运行目录的选取规则与改造前完全一致：打包成 exe（PyInstaller 等）时是 exe 同目录，
+    便于就地查看；开发态仍写 LOCALAPPDATA，避免把运行时日志塞进源码树。
+    """
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent / "playback-debug.log"
-    return default_runtime_directory() / "playback-debug.log"
+        return Path(sys.executable).resolve().parent / LOG_DIRNAME
+    return default_runtime_directory() / LOG_DIRNAME
+
+
+def default_debug_log_path() -> Path:
+    """调试日志默认路径：``<运行目录>/debug-log/current/playback-debug.log``。"""
+    return default_log_root() / LOG_CURRENT_DIRNAME / "playback-debug.log"
 
 
 def default_event_log_path() -> Path:
     """事件日志默认路径（与调试日志同目录的 ``playback-events.log``）。
+
+    段截断（``playback_audit.archive_current_segment``）只改目录名，不改文件名，
+    所以这里的派生关系在归档前后都成立。
 
     单独一份的理由：调试日志里的东西是 Agent 视角的采样，而宿主关心的是「我到底
     收到/没收到哪条事件」。合成一份就得拨 debug 开关才能看事件，且 callback 交付

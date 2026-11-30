@@ -444,10 +444,14 @@ class Provider:
     # 读得到就更新内容值；读不到就退回元素读数做活性检测，start/换集仍用
     # landing_position（一次 reveal）。None = 没有单独的 no-reveal 读取。
     content_progress: Callable[[Any], dict[str, Any]] | None = None
-    # 控件浮层视觉抑制（仅 netflix）：把站点自己的控件浮层设为透明。
-    # 这是全仓库**唯一**被授权的样式注入（见 ``_netflix_set_overlay_hidden``）：
-    # 仅 opacity:0、仅下述三个选择器、无任何 JS 行为；其他站为 None = 零动作。
+    # 控件浮层视觉抑制（白名单：netflix / disneyplus）：把站点自己的控件浮层设为透明
+    # 或涂白，无任何 JS 行为注入；其他站为 None = 零动作。两站的机制与选择器分列在
+    # ``_netflix_set_overlay_hidden`` / ``_disneyplus_set_overlay_hidden`` 的常量注释里。
     set_overlay_hidden: Callable[[Any, bool], dict[str, Any]] | None = None
+    # 开窗（人工选剧阶段）就先抑制控件浮层。true = 像 netflix 那样从会话开始就看不见控件；
+    # false（默认）= 只从 ``monitor/start`` 的 `from_start` 起抑制，人工选片时控件仍可见
+    # （录音窗口已被 from_start / settle / monitor_started / resume 四个点位覆盖）。
+    suppress_overlay_from_open: bool = False
     # 播放器层全屏（仅 netflix）：F11 只把浏览器 UI 藏起来（``document.fullscreenElement``
     # 仍为 null），站点自己的全屏按钮才会把播放器切成 DOM 全屏。它需要**真实鼠标输入**
     # ——``requestFullscreen`` 要 transient user activation，CDP 派发的点击被站点拒
@@ -722,8 +726,159 @@ NETFLIX_OVERLAY_HIDE_CSS = (
 )
 
 
+# Disney+ 控件浮层视觉抑制（实机取证 2026-11-26/27，`La emperatriz divorciada` T1:E3/E4，
+# 证据 `shots/disneyplus-overlay-suppress.json`，完整记录
+# `docs/DISNEYPLUS_OVERLAY_SUPPRESSION.md`）。
+# 与 Netflix 的两处结构性差异：
+#   1. **控件在 open shadow root 里**（实测 main frame 内 86 个 root）。写进 document.head 的
+#      样式与 document.querySelectorAll 都不穿透 shadow 边界 → 必须写进「命中的那个 root」；
+#   2. **标题栏既是浮层也是判据来源**：`[data-qa=title-bug.subtitle]` 是季集坐标唯一来源，
+#      而 `disneyplus_vod.TITLE_BUG_JS` 把「祖先链 opacity:0」判成不可用 → 标题栏不能透明，
+#      只能「涂白」（color/fill/background 置透明，保 computed opacity 与 DOM 文本）。
+# 反过来，控件条必须用 opacity:0：`.controls-footer` 子树里嵌套 shadow host 21 个（同 root 只有
+# 10 个），进度条填充由 root 29 内部的规则绘制，`*` 选择器改不到 → 涂白挡不住条子。
+# 实测否决项：`.controls-container` / `main-app-controls-overlay` 整层 opacity:0 会让
+# `read_vod` 退回 source=url、season/episode=null（next_episode_ready 的 T/E 静默丢失）。
+DISNEYPLUS_OVERLAY_STYLE_ID = "pv-controls-transparent-disneyplus"
+DISNEYPLUS_OVERLAY_RULES: tuple[tuple[str, str], ...] = (
+    # (选择器, 机制)；机制 = "opacity" | "paint"
+    (".controls-footer", "opacity"),
+    ('[data-qa="title-bug.container"]', "paint"),
+    ('[data-qa="toggle-mini-player.button-container"]', "opacity"),
+)
+# 涂白声明。`-webkit-text-fill-color` 是 Disney+ 设置文字颜色主用的属性；
+# `fill`/`stroke` 覆盖 SVG 图标；`background*` 覆盖色块/渐变。全部 `!important`：
+# 站点这些值都写在具体节点上。
+OVERLAY_PAINT_DECL = (
+    "color: transparent !important;"
+    " -webkit-text-fill-color: transparent !important;"
+    " text-shadow: none !important;"
+    " background: transparent !important;"
+    " background-image: none !important;"
+    " border-color: transparent !important;"
+    " box-shadow: none !important;"
+    " filter: none !important;"
+    " fill: transparent !important;"
+    " stroke: transparent !important;"
+)
+
+
+def overlay_rule_css(selector: str, mode: str) -> str:
+    """生成单条抑制规则（纯函数，离线单测用）。
+
+    ``opacity``：跨 shadow 边界对整棵子树做合成，能连嵌套 root 里的背景/图标一起挡住；
+    ``paint``：保留 computed opacity 与 DOM 文本（坐标判据不受影响），但只能覆盖
+    注入所用 root 内的元素（``*`` 不穿透，可继承属性会继承下去）。
+    """
+    if mode == "opacity":
+        return f"{selector} {{ opacity: 0 !important; }}"
+    if mode != "paint":
+        raise ValueError(f"unknown overlay mode: {mode}")
+    return (f"{selector}, {selector} *, {selector} *::before, {selector} *::after"
+            f" {{ {OVERLAY_PAINT_DECL} }}")
+
+
+def disneyplus_overlay_styles() -> list[dict[str, str]]:
+    """Disney+ 抑制清单 → [{"selector", "css"}]（顺序稳定，便于单测与审计）。"""
+    return [{"selector": selector, "css": overlay_rule_css(selector, mode)}
+            for selector, mode in DISNEYPLUS_OVERLAY_RULES]
+
+
+# 注入脚本：穿 shadow root 找命中位置，样式节点写进**命中的 root**（document 用 head）。
+# 同一 root 可能被多条规则命中，样式内容累加而不是覆盖；重复调用幂等（固定 id + 重建内容）。
+DISNEYPLUS_OVERLAY_JS = """([entries, prefix, on]) => {
+  const roots = [document];
+  for (let index = 0; index < roots.length; index += 1) {
+    for (const el of roots[index].querySelectorAll('*')) {
+      if (el.shadowRoot && !roots.includes(el.shadowRoot)) roots.push(el.shadowRoot);
+    }
+  }
+  const holderOf = (root) => (root === document)
+    ? (document.head || document.documentElement) : root;
+  if (!on) {
+    const removed = [];
+    for (const root of roots) {
+      const holder = holderOf(root);
+      for (const node of [...holder.querySelectorAll('style')]) {
+        if (node.id && node.id.indexOf(prefix + '-') === 0) { node.remove(); removed.push(node.id); }
+      }
+    }
+    return {active: false, removed: removed};
+  }
+  // 先按 root 汇总再统一写：多条规则可能命中同一个 root（例如将来把某个按钮并进
+  // 控件条所在的 root），逐条覆盖会只剩最后一条。
+  const cssByRoot = new Map();
+  const report = [];
+  for (const entry of entries) {
+    const hitRoots = [];
+    let total = 0;
+    roots.forEach((root, index) => {
+      let matched = 0;
+      try { matched = root.querySelectorAll(entry.selector).length; } catch (error) { matched = 0; }
+      if (!matched) return;
+      total += matched;
+      hitRoots.push(index);
+      if (!cssByRoot.has(index)) cssByRoot.set(index, []);
+      cssByRoot.get(index).push(entry.css);
+    });
+    report.push({selector: entry.selector, matched: total, roots: hitRoots});
+  }
+  cssByRoot.forEach((cssList, index) => {
+    const holder = holderOf(roots[index]);
+    const id = prefix + '-' + index;
+    let node = holder.querySelector('style#' + id);
+    if (!node) {
+      node = document.createElement('style');
+      node.id = id;
+      holder.appendChild(node);
+    }
+    node.textContent = cssList.join(' ');
+  });
+  return {active: true, rules: report};
+}"""
+
+
+def _disneyplus_set_overlay_hidden(page: Any, hidden: bool) -> dict[str, Any]:
+    """注入/撤除 Disney+ 控件浮层抑制（按 shadow root 分别写入）。
+
+    与 Netflix 那条的差别：
+      - 清单里每条规则可能落在不同的 shadow root，样式节点 id 带 root 序号；
+      - **按命中元素数判成功**：选择器随站点改版失效时 ``matched=0``，此时 ``ok=False``
+        并给出 ``overlay_selector_miss``，让「抑制失效」在日志里可见，而不是静默成功
+        （Netflix 那版只证明「style 元素已建」，不证明命中）。
+      - 同一个 root 被多条规则命中时，样式内容**拼接**写入（逐条覆盖会只剩最后一条）；
+        重复调用时同一 id 的节点被重写，因此幂等。
+
+    失败只如实回报，不拖异常：视觉抑制是增强，不是判据。
+    """
+    result: dict[str, Any] = {"ok": False, "hidden": hidden, "reason": None}
+    try:
+        raw = page.evaluate(DISNEYPLUS_OVERLAY_JS,
+                            [disneyplus_overlay_styles(), DISNEYPLUS_OVERLAY_STYLE_ID, hidden])
+    except PlaywrightError as exc:
+        result["reason"] = f"evaluate_failed:{exc.__class__.__name__}"
+        return result
+    payload = raw if isinstance(raw, dict) else {}
+    result["active"] = bool(payload.get("active"))
+    if not hidden:
+        result["ok"] = True
+        result["removed"] = payload.get("removed") or []
+        return result
+    rules = payload.get("rules") or []
+    result["rules"] = rules
+    missed = [str(row.get("selector")) for row in rules if not row.get("matched")]
+    if not rules:
+        result["reason"] = "overlay_no_rules"
+        return result
+    if missed:
+        result["reason"] = "overlay_selector_miss:" + ",".join(missed)
+        return result
+    result["ok"] = True
+    return result
+
+
 def _netflix_set_overlay_hidden(page: Any, hidden: bool) -> dict[str, Any]:
-    """注入/撤除 Netflix 控件浮层的透明样式（全仓库唯一的样式注入，见常量注释）。
+    """注入/撤除 Netflix 控件浮层的透明样式（样式注入白名单之一，见常量注释）。
 
     幂等：重复开启只改写同一个 style 元素（固定 id），关闭时元素不存在也报 ok。
     失败只如实回报（reason），不拖异常 —— 视觉抑制是增强，不是判据。
@@ -2096,7 +2251,9 @@ PROVIDERS: dict[str, Provider] = {
         # 只开第二道网，转移判定（series_identity）仍不装：季末换剧的
         # 「中断→重试」语义需要一次真实季末样本再决定是否改。
         landed_series_check=True,
-        # 控件浮层视觉抑制（唯一授权的样式注入，见 ``_netflix_set_overlay_hidden``）
+        # 控件浮层视觉抑制（样式注入白名单之一，见 ``_netflix_set_overlay_hidden``）。
+        # 开窗就抑制：``/watch/<id>`` 会自播，播放器出现得比 monitor/start 早得多。
+        suppress_overlay_from_open=True,
         set_overlay_hidden=_netflix_set_overlay_hidden,
         # 播放器 DOM 全屏只走元素接口，避免鼠标悬停误触速率控件。
         player_fullscreen=_netflix_player_fullscreen,
@@ -2167,6 +2324,10 @@ PROVIDERS: dict[str, Provider] = {
         # （一次 reveal，事件里的位置/时长需要真值）。
         landing_position=disneyplus_site_position,
         content_progress=partial(disneyplus_site_position, attempts=1, reveal=False),
+        # 控件浮层视觉抑制（实机取证 2026-11-26/27）：必须按 shadow root 分开注入，
+        # 控件条用 opacity:0、标题栏用涂白（保住 title-bug 坐标判据）。
+        # 见 ``_disneyplus_set_overlay_hidden`` 与 docs/DISNEYPLUS_OVERLAY_SUPPRESSION.md。
+        set_overlay_hidden=_disneyplus_set_overlay_hidden,
     ),
 }
 

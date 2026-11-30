@@ -47,7 +47,7 @@ from vod_info import VodInfo, duration_usable
 
 # 「站点自己切了集」的容差（秒）：Netflix 无缝连播实测在片尾前约 25 秒就切走，
 # 所以「上一拍位置已接近片尾」要留余地，否则用户中途换片会被误判成切集。
-EPISODE_END_WINDOW_SECONDS = 120.0
+EPISODE_END_WINDOW_SECONDS = 30.0
 # 「换了一条内容、且新内容从片头起播」的位置门槛（秒）。
 EPISODE_START_WINDOW_SECONDS = 60.0
 # 时长变化超过这个量（秒）才算「换了内容」：播放器元数据会小幅收敛（旧值 1s 误报），

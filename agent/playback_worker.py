@@ -26,7 +26,7 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -34,10 +34,21 @@ from typing import Any, TextIO
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+import pv_episodes
+from aws_media_identity import AwsMediaIdentity
 from aws_vod import vod_from_selection
 from episode_continuity import EpisodeContinuity
 from media_metadata import normalize_media
-from playback_audit import BACKUP_COUNT, MAX_FILE_BYTES, append_jsonl, summarize_params
+from playback_audit import (
+    BACKUP_COUNT,
+    MAX_FILE_BYTES,
+    append_jsonl,
+    archive_current_segment,
+    beijing_stamp,
+    current_log_directory,
+    summarize_archives,
+    summarize_params,
+)
 from playback_errors import CommandError, OperationCancelled
 from playback_record import PlaybackRecord
 from playback_recovery import (
@@ -46,6 +57,7 @@ from playback_recovery import (
     default_debug_log_path,
     default_event_log_path,
     default_faults_log_path,
+    default_log_root,
     default_requests_log_path,
     safe_url,
 )
@@ -84,6 +96,7 @@ from playback_transitions import (
 )
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 from providers import (
     CONTROLS_FADE_TIMEOUT_SECONDS,
     DEFAULT_PROVIDER,
@@ -134,6 +147,19 @@ PLAYER_SHELL_POLL_MS = 400
 DEFAULT_SAMPLE_INTERVAL_SECONDS = 5.0
 MIN_SAMPLE_INTERVAL_SECONDS = 2.0
 MAX_SAMPLE_INTERVAL_SECONDS = 60.0
+# 日志段截断的触发点：**宿主会因此停录**的五类事件（与 MFC 的
+# ClassifyPlaybackEvent 故障集合一致）。其余事件（心跳、content_notice、
+# playback_ended、next_episode_ready、监控正常 stop）一律不切段。
+LOG_ARCHIVE_EVENTS = (
+    "playback_interrupted",
+    "manual_intervention_required",
+    "next_episode_missing",
+    "worker_error",
+    "browser_closed",
+)
+# 复位「同一事故已切段」标记的事件：新会话 / 新的一次录制 / 宿主声明重新开始。
+# 统一在 ``event()`` 里复位，避免漏掉某个发射点（三处都走同一条事件通道）。
+LOG_ARCHIVE_RESET_EVENTS = ("browser_opened", "monitor_started", "monitor_reset")
 STALL_SAMPLE_LIMIT = 3
 # 长暂停分级（2026-11 驱动）：旧实现把暂停当永久合法状态——停滞每拍清零、
 # ``playback_paused`` 只在进入暂停时发一条，于是「暂停 40 分钟」与「暂停 2 秒」
@@ -435,6 +461,28 @@ def _normalized_series(title: str) -> str:
     return " ".join(title.split()).casefold()
 
 
+AWS_RECOVERY_ATTEMPTS = 3
+AWS_RECOVERY_SECONDS = 150.0
+
+
+@dataclass
+class AwsEpisodeRecovery:
+    natural_end_confirmed: bool
+    source: dict[str, Any]
+    target: dict[str, Any] | None = None
+    history: list[dict[str, Any]] = field(default_factory=list)
+    deadline: float | None = None
+    queued: bool = False
+
+    def evidence(self) -> dict[str, Any]:
+        target = self.target or {}
+        return {"trigger": "stale_content_error_at_end",
+                "natural_end_confirmed": self.natural_end_confirmed,
+                "source_entry": safe_url(self.source.get("current_entry_url")),
+                "target": {k: target[k] for k in ("season", "episode", "detail_id") if k in target},
+                "attempts": [dict(item) for item in self.history]}
+
+
 class PlaybackWorker:
     """拥有唯一 Playwright context 的常驻浏览器自动化 Worker。"""
 
@@ -444,6 +492,8 @@ class PlaybackWorker:
     fullscreen_restore_attempts: int = 0
     # 上一条非阻断性页面文案（只在文案变化时发 content_notice，避免每拍刷事件）
     last_content_notice: str | None = None
+    last_healthy_aws_message: str | None = None
+    aws_episode_recovery: AwsEpisodeRecovery | None = None
     # 长暂停通知已发到第几分钟（0 = 本段暂停还没发过）：按分钟去重，
     # 进入暂停后第一分钟发一条，之后每满一分钟再发一条。离开暂停时归零。
     paused_notice_minute: int = 0
@@ -468,6 +518,17 @@ class PlaybackWorker:
     # 命令审计与故障日志路径（均常开）：同样允许缺失
     requests_log_path: Path | None = None
     faults_log_path: Path | None = None
+    # 日志段目录：``<log_root>/debug-log/current/`` 是正在写的那一段，宿主停录事件发生时
+    # 整目录改成 ``<北京时间戳>_<事件>``。路径字符串本身不变（目录名固定 current），
+    # 所以事件回调分发器构造时快照的路径在截断后仍然有效。
+    log_root: Path | None = None
+    # 本段的起点（UTC ISO）：写进归档清单，回答“这一段从什么时候开始”。
+    log_segment_started_at: str | None = None
+    # 同一事故只切一次：``playback_interrupted`` 后紧跟的 ``manual_intervention_required``
+    # 或 ``browser_closed`` 不再多切一个只有两行的目录。
+    log_archive_incident: bool = False
+    # 最近一次归档的结果（``/v1/debug`` 可查；失败也要可见）
+    last_log_archive: dict[str, Any] | None = None
     # 读观看档案失败的限速状态（见 ``_note_viewing_profile_failure``）
     viewing_profile_error_at: float = 0.0
     viewing_profile_error_count: int = 0
@@ -584,7 +645,7 @@ class PlaybackWorker:
         self.stdout = stdout
         self.stderr = stderr
         self.on_event = on_event
-        self.commands: queue.Queue[CommandEnvelope | StdioCommand | dict[str, Any] | None] = queue.Queue()
+        self.commands: queue.Queue[CommandEnvelope | StdioCommand | AwsEpisodeRecovery | dict[str, Any] | None] = queue.Queue()
         self._browser_snapshot_lock = threading.Lock()
         self._browser_snapshot: dict[str, Any] | None = None
         self.runtime_ready = threading.Event()
@@ -636,9 +697,14 @@ class PlaybackWorker:
         self.content_id: str | None = None
         self.network_failures: list[dict[str, Any]] = []
         self._network_observer_page: Page | None = None
+        self._aws_media_identity: AwsMediaIdentity | None = None
         self.recovery_store = RecoveryStore()
         self.recovery_owner = "host"
         self.debug_enabled = False
+        self.log_root = default_log_root()
+        self.log_segment_started_at = utc_now()
+        self.log_archive_incident = False
+        self.last_log_archive = None
         self.debug_log_path = default_debug_log_path()
         self.event_log_path = default_event_log_path()
         self.requests_log_path = default_requests_log_path()
@@ -806,14 +872,30 @@ class PlaybackWorker:
         ``event_log_path`` / ``requests_log_path`` / ``faults_log_path`` 始终有值且
         不受开关影响：事件、命令与故障都是常开的审计轨迹。``log_rotation_*`` 是
         四份日志共用的轮转上限（超过就滚成 ``.1``/``.2``，不删现场）。
+
+        段布局类字段（2026-11-23）：``log_root`` 是 ``debug-log`` 根，``log_directory``
+        是正在写的 ``current``，``archives`` 是已归档段的数量与占用（**只统计不清理**），
+        ``archive_trigger_events`` 是会切段的五类事件，``last_log_archive`` 是最近一次的
+        结果（失败也可见）。
         """
         requests_log_path = getattr(self, "requests_log_path", None)
         faults_log_path = getattr(self, "faults_log_path", None)
+        log_root = getattr(self, "log_root", None)
+        # 归档**永不自动删除**（用户选择）：这里只统计数量与占用，清理由人工决定。
+        archives = summarize_archives(log_root)
         return {"enabled": self.debug_enabled, "log_path": str(self.debug_log_path),
                 "event_log_path": str(self.event_log_path) if self.event_log_path else None,
                 "event_log_enabled": True,
                 "requests_log_path": str(requests_log_path) if requests_log_path else None,
                 "faults_log_path": str(faults_log_path) if faults_log_path else None,
+                "log_root": str(log_root) if log_root else None,
+                "log_directory": (str(current_log_directory(log_root))
+                                  if log_root else None),
+                "log_segment_started_at": getattr(self, "log_segment_started_at", None),
+                "archive_trigger_events": list(LOG_ARCHIVE_EVENTS),
+                "archive_incident_active": bool(getattr(self, "log_archive_incident", False)),
+                "archives": archives,
+                "last_log_archive": getattr(self, "last_log_archive", None),
                 "aws_action_audit_error": getattr(self, "_last_aws_action_audit_error", None),
                 "episode_lifecycle_audit_error": getattr(self, "_last_episode_lifecycle_audit_error", None),
                 "empty_title_audit_error": getattr(self, "_last_empty_title_audit_error", None),
@@ -881,9 +963,16 @@ class PlaybackWorker:
         # ``browser_opened`` 的载荷来自 ``_browser_data()``，自带一份 ``last_event``：
         # 不剔除就会在镜像里套自己一层，推送体也随之多出一个陈旧副本。
         data.pop("last_event", None)
+        if event in LOG_ARCHIVE_RESET_EVENTS:
+            # 新会话 / 新录制：下一次停录事件重新切一段
+            self.log_archive_incident = False
         if event != "playback_heartbeat":
             self.debug("event_emitted", force=True, name=event, payload=data)
         self.record_event(event, data)
+        # 截断点：宿主会因这条事件停录，先把「截断前」的证据整目录归档再上报。
+        # 顺序是刻意的——事件自己的那两行（event_emitted / 事件日志）留在归档段里，
+        # 新段第一行是 log_archive（指向刚归档的目录），而回调投递审计落在新段。
+        self._archive_logs_for(event)
         # 同一份载荷镜像给拉取通道，宿主只轮询时字段名与推送体一致
         self.event_seq = getattr(self, "event_seq", 0) + 1
         self.last_event = {"event": event, "event_seq": self.event_seq,
@@ -891,6 +980,61 @@ class PlaybackWorker:
         # 切集可能阻塞整轮监控，不能等监控拍结束才发布事件。
         self._publish_browser_state()
         self.emit({"type": "event", "event": event, "session_id": self.session_id, **data})
+
+    def _archive_logs_for(self, event: str, *, provider_id: str | None = None,
+                          browser: str | None = None,
+                          reason: str | None = None) -> dict[str, Any] | None:
+        """把当前日志段归档成带北京时间后缀的目录；非停录事件零动作。
+
+        触发集合见 ``LOG_ARCHIVE_EVENTS``（宿主会停录的五类）。同一事故只切一次：
+        ``playback_interrupted`` 后紧跟的 ``browser_closed`` 不该再切出一个只含两行
+        的目录；标记在 ``browser_opened`` / ``monitor_started`` / ``monitor_reset`` 复位。
+
+        **归档失败不得打断事件上报**：这里吞掉一切异常，只往新段写一行
+        ``log_archive``（含失败原因），且 ``last_log_archive`` 让 ``/v1/debug`` 可见。
+        """
+        if event not in LOG_ARCHIVE_EVENTS:
+            return None
+        if getattr(self, "log_archive_incident", False):
+            return None
+        root = getattr(self, "log_root", None)
+        if root is None:  # __new__ 构造的离线测试路径没有 __init__
+            return None
+        # 只归档“确实属于本段”的日志：四份路径任一被静音（离线测试常见写法），或者
+        # 注入了落别处的自定义路径时，切段会搬错目录（实测：协调性测试把真实
+        # ``%LOCALAPPDATA%`` 里别的用例的文件当成本段搬走了）。
+        paths = (getattr(self, "debug_log_path", None),
+                 getattr(self, "event_log_path", None),
+                 getattr(self, "requests_log_path", None),
+                 getattr(self, "faults_log_path", None))
+        if any(path is None for path in paths):
+            return None
+        if Path(paths[0]).parent != current_log_directory(root):
+            return None
+        self.log_archive_incident = True
+        session_id = getattr(self, "session_id", None)
+        parts = [beijing_stamp(), event, (session_id or "").replace(" ", "-")[:64]]
+        suffix = "_".join(part for part in parts if part)
+        manifest = {
+            "event": event,
+            "reason": reason,
+            "session_id": session_id,
+            "provider": provider_id or getattr(getattr(self, "provider", None), "id", None),
+            "browser": browser or getattr(self, "browser", None),
+            "launch_mode": getattr(self, "launch_mode", None),
+            "state": _state_name(getattr(self, "state", None)),
+            "segment_started_at_utc": getattr(self, "log_segment_started_at", None),
+        }
+        try:
+            result = archive_current_segment(root, suffix=suffix,
+                                             manifest=self._debug_value(manifest))
+        except Exception as exc:  # noqa: BLE001 - 归档永远不得阻断事件上报
+            result = {"archived": False, "reason": "unexpected_error",
+                      "error": exc.__class__.__name__}
+        self.last_log_archive = result
+        self.log_segment_started_at = utc_now()
+        self.debug("log_archive", force=True, trigger=event, result=result)
+        return result
 
     def start_runtime(self) -> None:
         """启动 Playwright 驱动进程；只能由核心线程在监听命令之前调用一次。"""
@@ -1140,6 +1284,10 @@ class PlaybackWorker:
         self.cancel_requested.set()
         context = self.context
         session_id = self.session_id
+        # provider/browser 在后面会被重置成默认值，而归档清单要记的是**出事时**的
+        # 那个站点，所以先捕获。
+        provider_id = getattr(getattr(self, "provider", None), "id", None)
+        browser = getattr(self, "browser", None)
         had_browser = context is not None
         lock = getattr(self, "_stop_coordination_lock", None)
         if lock is None:  # Some offline tests construct a worker without __init__.
@@ -1159,8 +1307,10 @@ class PlaybackWorker:
         self.fullscreen = None
         self.fullscreen_restore_attempts = 0
         self.last_content_notice = None
+        self.last_healthy_aws_message = None
         self.paused_notice_minute = 0
         self.provider = get_provider(DEFAULT_PROVIDER)
+        self.aws_episode_recovery = None
         self.target_url = None
         self.detail_url = None
         self.started_episode_label = None
@@ -1172,6 +1322,7 @@ class PlaybackWorker:
         self.record = PlaybackRecord()
         self.network_failures = []
         self._network_observer_page = None
+        self._aws_media_identity = None
         self.end_candidate = None
         self.end_candidate_exhausted = False
         self.last_observed_status = None
@@ -1186,6 +1337,10 @@ class PlaybackWorker:
             except PlaywrightError as exc:
                 self.log(f"context.close failed: {exc.__class__.__name__}")
         if emit_event and had_browser:
+            # 关窗也是宿主判定停录的事件：先归档截断前的证据再发事件（provider/browser
+            # 已在上面捕获，此刻会话事实已经清空）。
+            self._archive_logs_for("browser_closed", provider_id=provider_id,
+                                   browser=browser, reason=reason)
             self.emit(
                 {
                     "type": "event",
@@ -1346,12 +1501,12 @@ class PlaybackWorker:
         self.fullscreen = fullscreen_result
         self.fullscreen_restore_attempts = 0
         self.provider = provider
-        # Netflix：控件浮层从开窗就抑制（人工选片/直接自播阶段也不出现进度条）。
-        # 放在这里而不是等 monitor/start：``/watch/<id>`` 会自播，播放器出现得比
-        # monitor/start 早得多，晚注入等于让人看一整段进度条。
-        # 抑制**不会**阻碍后面的全屏按钮点击（``opacity:0`` 不改变命中测试，实机已取证），
-        # 所以这里不需要为了点击留窗口。
-        self._set_overlay_hidden(page, True)
+        # 开窗就抑制浮层（仅声明了 ``suppress_overlay_from_open`` 的站点，当前是 netflix）：
+        # ``/watch/<id>`` 会自播，播放器出现得比 monitor/start 早得多，晚注入等于让人
+        # 看一整段进度条。disneyplus 人工选片，此位为 false，从 ``from_start`` 起才抑制。
+        # 抑制**不会**阻碍全屏按钮点击（实机已取证：opacity:0 不改变命中测试）。
+        if provider.suppress_overlay_from_open:
+            self._set_overlay_hidden(page, True)
         if fullscreen and opening_fullscreen is not None:
             # 开窗时已经在 F11 的 activation 窗口里试过（见上），这里只把结果记账：
             # 成功就是 element_api，跳过就是首页/目录页（等 monitor/start 再补）。
@@ -1468,7 +1623,8 @@ class PlaybackWorker:
 
     def _wait_for_advance(self, page: Page, attempts: int = 20,
                           minimum_duration: float | None = None,
-                          page_only: bool = False) -> dict[str, Any]:
+                          page_only: bool = False,
+                          checkpoint: Callable[[], bool] | None = None) -> dict[str, Any]:
         """等待正片推进，并把 Prime 播放器切换期的空探针视为暂态。
 
         ``page_only=True`` 只认传入页：启动前已识别了身份，就不能再因为另一个标签页
@@ -1489,9 +1645,11 @@ class PlaybackWorker:
         for attempt in range(attempts):
             if self.cancel_requested.is_set():
                 raise OperationCancelled()
-            context_pages = self.context.pages if self.context is not None else []
-            candidates = [page] if page_only else \
-                [page, *[candidate for candidate in context_pages if candidate is not page]]
+            if checkpoint is not None:
+                checkpoint()
+            candidates = [page]
+            if not page_only and self.context is not None:
+                candidates.extend(candidate for candidate in self.context.pages if candidate is not page)
             for candidate in candidates:
                 if candidate.is_closed():
                     continue
@@ -1693,6 +1851,11 @@ class PlaybackWorker:
         requested_session = params.get("session_id")
         if requested_session and requested_session != self.session_id:
             raise CommandError("unknown_session", "session_id does not match the active browser session.")
+        if self.aws_episode_recovery is not None:
+            blocked = self._episode_state().blocked_error()
+            if blocked is not None:
+                raise CommandError(blocked[0], "Episode recovery failed.", blocked[1])
+            raise CommandError("episode_recovery_pending", "Wait for next_episode_ready before starting.")
         # 默认 resume：从头开始只由显式 start_mode=from_start 触发。
         start_mode = params.get("start_mode", "resume")
         if start_mode not in ("resume", "from_start"):
@@ -1850,6 +2013,9 @@ class PlaybackWorker:
                 self.debug("episode_flow_discarded", season_url=self.season_url,
                            selection=selection)
                 self._episode_state().reset()
+        # Only collect after the identity gate and before this start launches the feature.
+        self._aws_media_identity = (AwsMediaIdentity(time.monotonic())
+                                    if provider.id == PROVIDER_AWS else None)
         try:
             advanced = self._take_episode_flow(page)
         except OperationCancelled:
@@ -2046,9 +2212,16 @@ class PlaybackWorker:
             self._episode_state().note_started()
         self.recovery_history = [{"at": utc_now(), "result": "started", **action}]
         self.network_failures = []
-        # 监控期间抑制控件浮层（仅 netflix 提供能力；from_start 的 settle 里已提前开过，
-        # 这里幂等再保证一次，覆盖 resume 模式）。
+        self.last_healthy_aws_message = None
+        # 监控期间抑制控件浮层（netflix / disneyplus 提供能力；from_start 的 settle 里已
+        # 提前开过，这里幂等再保证一次，覆盖 resume 模式）。
         overlay = self._set_overlay_hidden(page, True)
+        if self._aws_media_identity is not None:
+            if self.page is page:
+                self._aws_media_identity.seal_start()
+            else:
+                # A page handoff cannot inherit the stream of the verified page.
+                self._aws_media_identity = None
         self.monitoring = True
         if saved_target is not None:
             self.recovery_store.mark_recovery_succeeded(
@@ -2060,8 +2233,11 @@ class PlaybackWorker:
                    start_mode=start_mode, sample_interval_seconds=interval,
                    selection=selection_check, snapshot=started)
         if overlay is not None:
+            # rules 是「哪条规则命中了几个元素」：选择器随站点改版失效时这里能直接看出
+            # 是哪一条没命中（Netflix 那条只回报 style 元素已建，不回报命中）。
             self.debug("overlay_suppressed", provider=provider.id,
-                       ok=bool(overlay.get("ok")), reason=overlay.get("reason"))
+                       ok=bool(overlay.get("ok")), reason=overlay.get("reason"),
+                       rules=overlay.get("rules"))
         metadata = {
             "provider": provider.id,
             "detail_url": self.target_url,
@@ -2072,6 +2248,14 @@ class PlaybackWorker:
             "widevine": widevine_report(page),
             "play_action": action,
             "selection": selection_check,
+            # 控件浮层抑制的实际结果（仅装配了该能力的站点；其他站为 null）。
+            # `rules` 是「哪条规则命中了几个元素」——选择器失效时这里直接能看出是哪条没中。
+            "overlay": None if overlay is None else {
+                "ok": bool(overlay.get("ok")),
+                "active": bool(overlay.get("active")),
+                "reason": overlay.get("reason"),
+                "rules": overlay.get("rules"),
+            },
             "start_mode": start_mode,
         }
         self.event("monitor_started", metadata=metadata)
@@ -2194,8 +2378,8 @@ class PlaybackWorker:
                 "The feature player did not reach the beginning after starting playback.",
                 evidence,
             )
-        # 控件浮层视觉抑制（仅 netflix）：从现在起监控期间浮层透明，录制画面永不出现条子；
-        # 撤除时机在监控结束（stop/_escalate/片尾收口），探针与原生输入不受影响。
+        # 控件浮层视觉抑制（netflix / disneyplus）：从现在起监控期间浮层不可见，录制画面
+        # 不会出现条子；撤除时机在监控结束（stop/_escalate/片尾收口），探针与原生输入不受影响。
         self._set_overlay_hidden(page, True)
         # 等进度栏自然消退：纯 DOM 轮询（零鼠标输入）。超时只警告——控件没消退
         # 不该把「已回到开头」变成失败，本轮已经用暂停态的落点读过判据了。
@@ -2339,7 +2523,10 @@ class PlaybackWorker:
         """控件浮层视觉抑制（仅 provider 提供该能力时生效，其他站零动作）。
 
         失败只打日志：抑制是视觉增强不是判据，探针与原生输入在注入期间均不受影响
-        （实机验证见 ``providers._netflix_set_overlay_hidden`` 的常量注释）。
+        （实机验证见 ``providers._netflix_set_overlay_hidden`` /
+        ``providers._disneyplus_set_overlay_hidden`` 的常量注释）。
+        ``ok=False`` 不代表画面坏了：它表示「这次抑制没证明生效」（典型原因：站点改版
+        导致选择器不命中），此时录制会退回“有条子”。
         """
         set_hidden = getattr(self.provider, "set_overlay_hidden", None)
         if set_hidden is None or page is None or page.is_closed():
@@ -2445,11 +2632,12 @@ class PlaybackWorker:
                        attempts=self.fullscreen_restore_attempts, last=result)
 
     def _attach_network_observers(self, page: Page) -> None:
-        """记录真实 HTTP 失败；仅媒体相关失败可直接判为播放网络中断。"""
+        """记录 HTTP 失败，并为 AWS 采集成功的正片分片响应。"""
         if self._network_observer_page is page:
             return
+        self._aws_media_identity = None
         self._network_observer_page = page
-        page.on("response", self._observe_response)
+        page.on("response", lambda response: self._observe_response(response, page=page))
         page.on("requestfailed", self._observe_request_failed)
 
     def _append_network_failure(self, *, source: str, url: str, resource_type: str,
@@ -2467,8 +2655,25 @@ class PlaybackWorker:
         self.network_failures = [*self.network_failures, item][-MAX_NETWORK_FAILURES:]
         self.debug("network_failure", failure=item)
 
-    def _observe_response(self, response: Any) -> None:
-        """response 监听器：仅在监控中记录 HTTP >=400 的失败响应。"""
+    def _observe_response(self, response: Any, *, page: Page | None = None) -> None:
+        """保持原失败判据；成功响应只进当前 AWS 起播/监控轮次的私有观察器。"""
+        if response.status in (200, 206):
+            tracker = getattr(self, "_aws_media_identity", None)
+            if (tracker is not None and page is not None and page is self.page
+                    and (self.monitoring or self.state is WorkerState.STARTING)):
+                request = response.request
+                if request.method == "GET":
+                    started_ms = request.timing.get("startTime", 0)
+                    if started_ms > 0:
+                        now = time.monotonic()
+                        # Playwright startTime is wall-clock epoch ms. Compare in the
+                        # monitor's clock domain; a late response from an earlier start
+                        # must not seed this round's identity.
+                        age = time.time() - started_ms / 1_000.0
+                        if age >= -1.0:
+                            tracker.record_response(response.url, response.status,
+                                                    requested_at=now - max(age, 0.0), now=now)
+            return
         if not self.monitoring or response.status < 400:
             return
         request = response.request
@@ -2532,6 +2737,7 @@ class PlaybackWorker:
         """
         self.monitoring = False
         self.next_sample_at = None
+        self._aws_media_identity = None
         self.state = WorkerState.INTERRUPTED_WAITING
         # 监控结束：恢复控件浮层可见（浏览器保持打开，后续人工/恢复阶段需要它）
         self._set_overlay_hidden(self.page, False)
@@ -2585,6 +2791,8 @@ class PlaybackWorker:
             snapshot=snapshot,
             target_url=self.target_url,
             stall_samples=self.stall_samples,
+            **({"episode_recovery": self.aws_episode_recovery.evidence()}
+               if event_name == "playback_ended" and self.aws_episode_recovery else {}),
         )
 
     def _safe_monitor_tick(self) -> None:
@@ -2688,6 +2896,37 @@ class PlaybackWorker:
             # 字幕不可用 toast 与播放无关：放行，原文案仍随快照带回（见 helper 注释）。
             self.debug("subtitle_notice_ignored", message=content_error)
             content_error = None
+        previous_healthy_message = self.last_healthy_aws_message
+        self.last_healthy_aws_message = None
+        if provider.id == PROVIDER_AWS and feature is not None:
+            current_position = provider.time_of(snapshot)
+            if (feature.get("size") and feature["size"] != "0x0" and feature.get("paused") is False
+                    and (feature.get("ready") or 0) >= 2
+                    and not provider.player_error(snapshot)
+                    and current_position is not None and self.last_position is not None
+                    and current_position > self.last_position + 0.1):
+                self.last_healthy_aws_message = content_error
+        candidate = self.end_candidate or {}
+        stale_message = (previous_healthy_message == content_error
+                         or (candidate.get("reason") == "stale_content_error_at_end"
+                             and candidate.get("content_error") == content_error))
+        if (provider.id == PROVIDER_AWS and content_error and stale_message
+                and not self.end_candidate_exhausted
+                and verdict in (VERDICT_PLAYER_MISSING, VERDICT_PLAYER_INVISIBLE)
+                and self.last_position is not None and self.last_duration is not None
+                and self.last_duration > 0
+                and self.last_position >= self.last_duration - EPISODE_END_WINDOW_SECONDS
+                and not provider.player_error(snapshot) and not self.network_failures):
+            if self._end_candidate_tick(snapshot, reason="stale_content_error_at_end"):
+                if self.end_candidate is not None:
+                    self.end_candidate["content_error"] = content_error
+                    self._emit_observation("playback_heartbeat", snapshot, "feature_player_missing")
+                    self.next_sample_at = time.monotonic() + self.sample_interval_seconds
+            else:
+                # 站点连播确认不了：先通知宿主停录，页面动作留给 stop_monitor 补做。
+                self._begin_aws_episode_recovery(confirmed=False)
+                self._finish_episode(snapshot, advance=False)
+            return
         if content_error and self._content_error_blocks_playback(snapshot, feature):
             confirm = self._content_error_confirmed(page, snapshot, feature)
             if not confirm["blocks"]:
@@ -2725,7 +2964,12 @@ class PlaybackWorker:
                 self._finish_episode(snapshot)
                 return
 
+        if self._confirm_aws_media_transition(snapshot, obs, feature):
+            return
         if self._dispatch_steady_state(provider, page, snapshot, derivation, obs):
+            scheduled = getattr(self, "next_sample_at", None)
+            if self.monitoring and scheduled is not None:
+                self.next_sample_at = self._aws_media_sample_at(scheduled)
             return
         if verdict in (VERDICT_SAME_PLAYING, VERDICT_SEEK_BACK, VERDICT_STALLED_WINDOW):
             # 停滞复核只跟「读得到位置且在推进判定里」的拍比（现行语义：缺位态无位置可比）
@@ -2764,7 +3008,8 @@ class PlaybackWorker:
                     self.stall_samples = 0
                     self.last_observed_status = "playing"
                     self._emit_observation("playback_heartbeat", fresh, "playing")
-                    self.next_sample_at = time.monotonic() + self.sample_interval_seconds
+                    self.next_sample_at = self._aws_media_sample_at(
+                        time.monotonic() + self.sample_interval_seconds)
                     return
             self._escalate("playback_stalled", fresh)
             return
@@ -2772,7 +3017,39 @@ class PlaybackWorker:
             self._maintain_fullscreen(page)
         if content_error:
             self._record_content_notice(snapshot, content_error)
-        self.next_sample_at = time.monotonic() + self.sample_interval_seconds
+        self.next_sample_at = self._aws_media_sample_at(
+            time.monotonic() + self.sample_interval_seconds)
+
+    def _confirm_aws_media_transition(
+        self, snapshot: dict[str, Any] | None, obs: TickObservation,
+        feature: dict[str, Any] | None,
+    ) -> bool:
+        tracker = getattr(self, "_aws_media_identity", None)
+        if tracker is None or self.provider.end_tail_ratio is None or self.cancel_requested.is_set():
+            return False
+        # Keep a private tail sample: normal seek_back intentionally resets the
+        # general position baseline before later head observations can confirm.
+        healthy = bool(obs.readable and feature is not None and obs.size
+                       and obs.size != "0x0" and feature.get("paused") is False
+                       and (feature.get("ready") or 0) >= 2)
+        evidence = tracker.observe(now=obs.now, position=obs.position, duration=obs.duration,
+                                   healthy=healthy, tail_ratio=self.provider.end_tail_ratio,
+                                   head_window=EPISODE_START_WINDOW_SECONDS)
+        if evidence is None or self.cancel_requested.is_set():
+            return False
+        self.debug("aws_media_transition_confirmed", force=True, evidence=evidence,
+                   started_episode_entry_url=self.started_episode_entry_url)
+        self._finish_episode(snapshot)
+        return True
+
+    def _aws_media_sample_at(self, regular_sample_at: float) -> float:
+        tracker = getattr(self, "_aws_media_identity", None)
+        deadline = tracker.pending_until if tracker is not None else None
+        if deadline is None:
+            return regular_sample_at
+        # Don't wait inside the worker: stop/reset retain their normal priority.
+        now = time.monotonic()
+        return min(regular_sample_at, now + 1.0, max(now + 0.1, deadline))
 
     def _transition_caps(self) -> TransitionCaps:
         """从 Provider 装配推导参数（会话内不变；每拍新建，避免缓存失配）。"""
@@ -3211,6 +3488,10 @@ class PlaybackWorker:
 
         # 同 monitor/start：先暂停、再 seek。这条命令原本不动播放状态，所以结束时
         # 要把自己造成的那次暂停恢复掉（原本就暂停的不碰）。
+        # A commanded rewind must not look like an automatic episode boundary.
+        tracker = getattr(self, "_aws_media_identity", None)
+        if tracker is not None:
+            tracker.discard_boundary(time.monotonic())
         result, pause_state = self._seek_to_start(page, before)
 
         # seek 会让播放器短暂重载；等它就绪，否则紧接着的采样会读到
@@ -3831,12 +4112,12 @@ class PlaybackWorker:
         模块（`Provider.episodes`）切过去并暂停在起点，随后发 next_episode_ready；
         下一次 monitor/start 直接续播即可。
 
-        ``advance=False`` 只给 ``_finish_series``（站点播的是另一部剧，本剧没有
-        下一集）：本集照常收口，但绝不能把别的剧当下一集录下来。
+        ``advance=False`` 用于剧末，或 AWS 未确认的片尾恢复（先通知宿主停录）。
         """
         self.monitoring = False
         self.next_sample_at = None
         self.state = WorkerState.ENDED
+        self._aws_media_identity = None
         # 片尾收口：下一集会暂停在起点等待宿主 stop/start，控件浮层恢复可见便于人工核对
         self._set_overlay_hidden(self.page, False)
         self.end_candidate = None
@@ -3909,11 +4190,14 @@ class PlaybackWorker:
         except CommandError as exc:
             self._episode_state().note_blocked(exc.code, exc.details)
         except PlaywrightError as exc:
-            # 没写 debug 就看不出「切集到底跑到哪一步失败」：本分支只记状态机，不发人工事件
+            # 保留页面访问失败的证据；AWS 恢复还需通知等待 next_episode_ready 的宿主。
             self.debug("episode_advance_failed", code="inventory_unreadable",
                        error=exc.__class__.__name__)
-            self._episode_state().note_blocked("inventory_unreadable",
-                                               {"error": exc.__class__.__name__})
+            details: dict[str, Any] = {"error": exc.__class__.__name__}
+            if self.aws_episode_recovery is not None:
+                details["episode_recovery"] = self.aws_episode_recovery.evidence()
+                self._manual_intervention("inventory_unreadable", **details)
+            self._episode_state().note_blocked("inventory_unreadable", details)
 
     def _take_episode_flow(self, page: Page) -> bool:
         """monitor/start 侧兜底：片尾那次切集被打断时在这里补做。
@@ -3956,6 +4240,96 @@ class PlaybackWorker:
         except Exception as exc:  # noqa: BLE001 - audit failure must not replace playback errors.
             self._last_episode_lifecycle_audit_error = type(exc).__name__
 
+    def _begin_aws_episode_recovery(self, *, confirmed: bool) -> None:
+        self.aws_episode_recovery = AwsEpisodeRecovery(confirmed, {
+            "current_entry_url": self.started_episode_entry_url,
+            "started_label": self.started_episode_label,
+            "season_url": self.season_url,
+            "detail_url": self.detail_url,
+            "target_url": self.target_url,
+        })
+
+    def _recover_aws_episode(self, page: Page, task: AwsEpisodeRecovery) -> dict[str, Any]:
+        if task.deadline is None:
+            task.deadline = time.monotonic() + AWS_RECOVERY_SECONDS
+        deadline = task.deadline
+
+        def check() -> bool:
+            if self.cancel_requested.is_set():
+                raise OperationCancelled()
+            if time.monotonic() >= deadline:
+                raise CommandError("episode_recovery_timeout", "Episode recovery time budget expired.")
+            if page.is_closed():
+                raise CommandError("page_not_available", "The episode page was closed.")
+            return False
+
+        controls = replace(self._episode_controls(), cancelled=check,
+                           wait_advance=lambda p: self._wait_for_advance(p, page_only=True,
+                                                                         checkpoint=check))
+        try:
+            while len(task.history) < AWS_RECOVERY_ATTEMPTS:
+                check()
+                attempt = {"attempt": len(task.history) + 1,
+                           "stage": "prepare" if task.target is None else "launch"}
+                task.history.append(attempt)
+                try:
+                    if task.target is None:
+                        target = pv_episodes.prepare_next_target(page, controls, **task.source)
+                        if not target.get("detail_id") or not host_belongs_to(self.provider, target["entry_url"]):
+                            raise CommandError("invalid_entry_url", "The target has no usable Prime episode entry.")
+                        task.target = target
+                    check()
+                    attempt["stage"] = "launch"
+                    landed = pv_episodes.launch_next_target(page, controls, task.target, pause=True)
+                    if landed["anchor"]["detail_id"] != task.target["detail_id"]:
+                        raise CommandError("episode_landing_mismatch", "Landed on a different episode.",
+                                           {"landed_detail_id": landed["anchor"]["detail_id"]})
+                    check()
+                    attempt["result"] = "verified"
+                    return landed
+                except OperationCancelled:
+                    attempt["result"] = "cancelled"
+                    raise
+                except PlaywrightTimeout as exc:
+                    error = CommandError("episode_page_timeout", "Episode page action timed out.",
+                                         {"error": type(exc).__name__})
+                except PlaywrightError as exc:
+                    error = CommandError("episode_page_error", "Episode page action failed.",
+                                         {"error": type(exc).__name__})
+                except CommandError as exc:
+                    error = exc
+                    # 清单空时无法反查一个已保存的集入口，不能等同于没有起播身份。
+                    if (exc.code == "episode_identity_unknown" and exc.details.get("entries") == []
+                            and task.source.get("current_entry_url")):
+                        error = CommandError("inventory_incomplete", "Episode entries are not loaded.", exc.details)
+                attempt["result"] = error.code
+                self._audit_episode_lifecycle("aws_episode_recovery_attempt", **task.evidence())
+                if (len(task.history) == AWS_RECOVERY_ATTEMPTS or error.code not in {
+                        "inventory_incomplete", "inventory_unreadable", "episode_page_timeout",
+                        "playback_did_not_advance", "pause_not_confirmed"}):
+                    raise error
+            # 最后一次主动尝试被 stop 打断：不得给补做另发三次额度。
+            raise CommandError("episode_recovery_exhausted", "All recovery attempts were used.")
+        except CommandError as exc:
+            raise CommandError(exc.code, str(exc), {**exc.details, "episode_recovery": task.evidence()}) from exc
+
+    def _run_queued_aws_recovery(self, task: AwsEpisodeRecovery) -> None:
+        task.queued = False
+        if (task is not self.aws_episode_recovery or self.cancel_requested.is_set()
+                or self._episode_state().blocked_error() is not None):
+            return
+        try:
+            if self.page is None or self.page.is_closed():
+                raise CommandError("page_not_available", "The episode page was closed.")
+            self._prepare_next_episode()
+        except Exception as exc:  # noqa: BLE001 - queued page work must not kill the core thread.
+            code = exc.code if isinstance(exc, CommandError) else "episode_recovery_failed"
+            details = {"episode_recovery": task.evidence(), "error_type": type(exc).__name__}
+            self._episode_state().note_blocked(code, details)
+            self._manual_intervention(code, **details)
+        finally:
+            self._publish_browser_state()
+
     def _advance_episode(self, page: Page, *, pause_at_start: bool) -> dict[str, Any]:
         """片尾切集：页面动作交站点模块（Provider.episodes），这里只管状态机与事件。
 
@@ -3980,13 +4354,16 @@ class PlaybackWorker:
                    detail_url=self.detail_url)
         self._active_episode_audit_id = advance_id
         try:
-            landed = adapter.advance(
-                page, self._episode_controls(), pause=pause_at_start,
-                previous_id=self.content_id, season_url=self.season_url,
-                detail_url=self.detail_url, target_url=self.target_url,
-                started_label=getattr(self, "started_episode_label", None),
-                current_entry_url=getattr(self, "started_episode_entry_url", None),
-            )
+            if self.aws_episode_recovery is not None:
+                landed = self._recover_aws_episode(page, self.aws_episode_recovery)
+            else:
+                landed = adapter.advance(
+                    page, self._episode_controls(), pause=pause_at_start,
+                    previous_id=self.content_id, season_url=self.season_url,
+                    detail_url=self.detail_url, target_url=self.target_url,
+                    started_label=getattr(self, "started_episode_label", None),
+                    current_entry_url=getattr(self, "started_episode_entry_url", None),
+                )
             self._verify_landed_series(landed)
         except CommandError as exc:
             self._audit_episode_lifecycle("episode_advance_failed", advance_id=advance_id,
@@ -4047,7 +4424,11 @@ class PlaybackWorker:
         # 只有「片尾自备下一集」才发事件（此时正片暂停在起点）；start 侧补做不发，
         # 因为调用方就在那次 start 里，monitor_started 就是就绪信号。
         if pause_at_start:
-            self.event("next_episode_ready", **self._episode_payload(landed))
+            payload = self._episode_payload(landed)
+            if self.aws_episode_recovery is not None:
+                payload["episode_recovery"] = self.aws_episode_recovery.evidence()
+                self.aws_episode_recovery = None
+            self.event("next_episode_ready", **payload)
         return landed
 
     def _verify_landed_series(self, landed: dict[str, Any]) -> None:
@@ -4184,9 +4565,10 @@ class PlaybackWorker:
             return False
         candidate["attempts"] += 1
         try:
+            options = {"allow_range_switch": False} if reason == "stale_content_error_at_end" else {}
             verdict = confirm(page, season_url=self.season_url,
                               detail_url=self.detail_url, target_url=self.target_url,
-                              started_label=self.started_episode_label)
+                              started_label=self.started_episode_label, **options)
         except PlaywrightError as exc:
             verdict = {"confirmed": False, "reason": "inventory_unreadable",
                        "error": exc.__class__.__name__}
@@ -4198,6 +4580,8 @@ class PlaybackWorker:
                  "recorded": verdict.get("recorded"),
                  "expected": verdict.get("expected"),
                  "current": verdict.get("current")})
+            if reason == "stale_content_error_at_end":
+                self._begin_aws_episode_recovery(confirmed=True)
             self._finish_episode(snapshot)
             return True
         if candidate["attempts"] >= END_CANDIDATE_MAX_ATTEMPTS:
@@ -4468,15 +4852,17 @@ class PlaybackWorker:
             if (keep_browser_open and self._handles_episode_flow()
                     and self._episode_state().needs_advance()
                     and self._episode_state().blocked_error() is None):
-                page = self.page if self.page is not None and not self.page.is_closed() \
-                    else (self.context.pages[0] if self.context.pages else None)
-                if page is not None:
+                page = self.page
+                if self.aws_episode_recovery is None and (page is None or page.is_closed()):
+                    page = self.context.pages[0] if self.context.pages else None
+                if page is not None or self.aws_episode_recovery is not None:
                     prepare = self._consume_stop_cancellation(generation)
             if not prepare:
                 self.cancel_requested.set()
             self.monitoring = False
             self.next_sample_at = None
             self.stall_samples = 0
+            self._aws_media_identity = None
             # 监控结束：控件浮层恢复可见（浏览器保持打开的人工阶段需要它）
             self._set_overlay_hidden(self.page, False)
             if self.state is not WorkerState.ENDED:
@@ -4486,6 +4872,12 @@ class PlaybackWorker:
             self.event("monitor_stopped", was_monitoring=was_monitoring, keep_browser_open=keep_browser_open)
             if not keep_browser_open:
                 self._close_browser(reason="stop_monitor_requested_close", emit_event=True)
+            elif prepare and self.aws_episode_recovery is not None:
+                # 等 stop 返回再在同一核心线程执行，不让多轮起播占住宿主的 HTTP 请求。
+                task = self.aws_episode_recovery
+                if not task.queued:
+                    task.queued = True
+                    self.commands.put(task)
             elif prepare and not self.cancel_requested.is_set():
                 try:
                     self._advance_episode(page, pause_at_start=True)
@@ -4542,6 +4934,8 @@ class PlaybackWorker:
         self._set_overlay_hidden(self.page, False)
         self.state = WorkerState.BROWSER_OPEN
         episodes.reset()
+        self.aws_episode_recovery = None
+        self._aws_media_identity = None
         self.season_url = None
         self.started_episode_label = None
         self.started_episode_entry_url = None
@@ -4551,6 +4945,7 @@ class PlaybackWorker:
         self.end_candidate_exhausted = False
         self.last_observed_status = None
         self.last_content_notice = None
+        self.last_healthy_aws_message = None
         self.paused_notice_minute = 0
         self.stall_samples = 0
         self.last_advance_at = time.monotonic()
@@ -4860,6 +5255,8 @@ class PlaybackWorker:
         # 对齐到时间轴的一行（实测 2026-11-12 日志被重启清空，事后无法判断断点）。
         self.debug("worker_start", force=True, frozen=bool(getattr(sys, "frozen", False)),
                    log_dir=str(getattr(self, "debug_log_path", None)),
+                   log_root=str(getattr(self, "log_root", None)),
+                   log_segment_started_at=getattr(self, "log_segment_started_at", None),
                    requests_log_path=str(getattr(self, "requests_log_path", None)),
                    faults_log_path=str(getattr(self, "faults_log_path", None)))
         try:
@@ -4906,6 +5303,9 @@ class PlaybackWorker:
                 if command is None:
                     self.log("stdin closed; shutting down")
                     self.running = False
+                    continue
+                if isinstance(command, AwsEpisodeRecovery):
+                    self._run_queued_aws_recovery(command)
                     continue
                 if isinstance(command, CommandEnvelope):
                     result = self._execute_envelope(command)

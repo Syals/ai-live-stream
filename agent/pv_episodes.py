@@ -23,14 +23,16 @@
   不得用它对账。
 
 ``advance_episode`` 是片尾切集的**页面动作部分**（暂停、``Escape`` 关播放器、回季页、
-从集入口起播），播放控制通过 ``providers.EpisodeControls`` 从 worker 借入，
-状态机与事件仍由 worker 负责。
+从集入口起播），由 ``prepare_next_target``（回季页推导并**冻结**下一集目标与元数据）与
+``launch_next_target``（只按冻结目标从集入口起播）组合而成；播放控制通过
+``providers.EpisodeControls`` 从 worker 借入，状态机与事件仍由 worker 负责。
 """
 
 from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -104,11 +106,14 @@ EPISODE_INVENTORY_JS = r"""() => {
             : null};
 }"""
 
-# 集身份：西语区实测为「T1 E6」；兼容「Temporada 1, Episodio 6」与英文形态
+# 集身份：西语区实测为「T1 E6」；兼容「Temporada 1, Episodio 6」与英文形态。
+# 集数必须容三位：长季实测有 120 集（2026-11-25 Downloads/11-25-aws-3，T10 E100），
+# 旧的 `\d{1,2}` 让 `E100` 在 `\b` 上匹配失败 → 主按钮认不出 → selection_identity_unknown，
+# 监控在 E99 之后再也无法 start。
 _EPISODE_RE = re.compile(
-    r"\bT\s?(\d{1,2})\s?[\u00b7\-]?\s?E\s?(\d{1,2})\b"
-    r"|Temporada\s+(\d{1,2}).*?Episodio\s+(\d{1,2})"
-    r"|Season\s+(\d{1,2}).*?Episode\s+(\d{1,2})",
+    r"\bT\s?(\d{1,2})\s?[\u00b7\-]?\s?E\s?(\d{1,3})\b"
+    r"|Temporada\s+(\d{1,2}).*?Episodio\s+(\d{1,3})"
+    r"|Season\s+(\d{1,2}).*?Episode\s+(\d{1,3})",
     re.IGNORECASE,
 )
 _SEASON_RE = re.compile(
@@ -120,7 +125,7 @@ _SEASON_RE = re.compile(
 # 单集形态（实测 El Joven Sherlock）：aria-label 只有「episodio N / episode N」，
 # 不带 Reacher 实测的「T1 E5」格式。季选择器缺席或只有一个季时按 T1 处理，
 # 多季时歧义跳过（不猜）。
-_EPISODE_ONLY_RE = re.compile(r"\bepisodio\s+(\d{1,2})\b|\bepisode\s+(\d{1,2})\b",
+_EPISODE_ONLY_RE = re.compile(r"\bepisodio\s+(\d{1,3})\b|\bepisode\s+(\d{1,3})\b",
                              re.IGNORECASE)
 
 # 卡片标题形态（实测 2026-11-14）：`25. Capítulo 25: Érase una traición` /
@@ -154,8 +159,12 @@ RELOAD_INVENTORY_POLLS = 8
 RANGE_LABEL_RE = re.compile(
     r"^(?:Episodios?|Episodes?)\s+(\d+)\s*[-\u2013]\s*(\d+)$", re.IGNORECASE)
 RANGE_SELECTED_RE = re.compile(r"(\d+)\s*[-\u2013]\s*(\d+)\s*$")
-# 切段后注水耗时实测 2.1-5.1s（两次实机），预算取 15s。
+# 切段后注水耗时实测 2.1-5.1s（两次实机）：段扫描与只读确认链用 15s。
 RANGE_POLLS = 15
+# 片尾切集等目标集入口放宽到 30s：实机观察到的注水时间经常超过 2.1-5.1s，而
+# 2026-11-24 20:51 那次 15s 里始终没等到入口。片尾切集的宿主预算够（stop 120s /
+# start 180s）；段扫描仍用 RANGE_POLLS，避免多段扫描时预算相乘。
+RANGE_TARGET_POLLS = 30
 RANGE_POLL_MS = 1_000
 # 切段是「点两下 + 等重渲染」，必须验证选中段真的换了；实测一次成功（0.85-2.5s），
 # 也实测过点了但段没换（2026-11-14 11:21 每次失败都如此）。收起浮层后重试。
@@ -363,6 +372,18 @@ def _as_span_list(span: tuple[int, int] | None) -> list[int] | None:
     return list(span) if span else None
 
 
+def _range_reading(inventory: dict[str, Any]) -> dict[str, Any]:
+    """等目标集时的一拍读数：选中段 + 卡片区间 + 入口条数。
+
+    切段被页面重渲染冲回默认段只有这里看得出来：``range_note`` 的 ``selected`` 是
+    点击时的快照、``listed`` 是结束时的结论，中间过程此前没有任何记录
+    （2026-11-24 20:51 的失败只能靠推）。
+    """
+    return {"selected": _as_span_list(inventory.get("range_selected")),
+            "span": entries_span(inventory),
+            "entries": len(inventory.get("entries") or {})}
+
+
 def _wait_range_applied(page: Page, span: tuple[int, int], *,
                         target: tuple[int, int] | None = None,
                         timeout_ms: float | None = None) -> dict[str, Any]:
@@ -515,6 +536,7 @@ def _reload_and_reselect(page: Page, span: tuple[int, int], first: dict[str, Any
 def ensure_episode_listed(page: Page, season: int, episode: int, *,
                           inventory: dict[str, Any] | None = None,
                           reload: Any = None,
+                          polls: int = RANGE_POLLS,
                           ) -> tuple[dict[str, Any], dict[str, Any]]:
     """确保 ``(season, episode)`` 的集入口出现在清单里（必要时先切到它的区间段）。
 
@@ -524,6 +546,9 @@ def ensure_episode_listed(page: Page, season: int, episode: int, *,
     ``reload`` 是可选的「重载季页」回调：只在切段没生效时调用，且只重试一轮。
     只给片尾切集传（``advance_episode``）；只读确认链（``confirm_swapped_episode`` /
     启动时取集入口）保持不传，重载页面会改变那些路径的语义。
+
+    ``polls`` 是切段成功后等目标集入口的轮询拍数。片尾切集传 ``RANGE_TARGET_POLLS``
+    （30s）；其余路径沿用 ``RANGE_POLLS``（15s），免得监控拍内的只读确认长时间占线程。
     """
     target = (season, episode)
     inv = inventory if inventory is not None else read_inventory(page)
@@ -556,15 +581,26 @@ def ensure_episode_listed(page: Page, season: int, episode: int, *,
             return inv, note
     if click.get("reloaded"):
         inv = read_inventory(page)
-    for _ in range(RANGE_POLLS):
+    # ``poll`` 0 是循环起点用的清单（点击成功且没有重载时它仍是点击前的读数）；
+    # 之后只在「选中段或卡片区间变了」时追加一条：切段被重渲染冲回默认段是这里
+    # 唯一能看出来的证据，正常注水不会产生多余条目。
+    samples = [{"poll": 0, **_range_reading(inv)}]
+    waited = 0
+    for _ in range(polls):
         if target in inv["entries"]:
             break
         page.wait_for_timeout(RANGE_POLL_MS)
         inv = read_inventory(page)
+        waited += 1
+        reading = _range_reading(inv)
+        if reading["selected"] != samples[-1]["selected"] \
+                or reading["span"] != samples[-1]["span"]:
+            samples.append({"poll": waited, **reading})
     note = {"switched": True, "range": list(span),
             "listed": target in inv["entries"],
             "click": click.get("reason") or click.get("option_label"),
-            "attempts": click.get("attempts")}
+            "attempts": click.get("attempts"),
+            "polls": waited, "samples": samples[-10:]}
     if click.get("reloaded"):
         note["reload"] = {key: click.get(key) for key in
                            ("reloaded", "first", "hydration", "second", "error")
@@ -717,7 +753,7 @@ def _key_payload(key: tuple[int, int] | None) -> dict[str, int] | None:
 
 def confirm_swapped_episode(
     page: Page, *, season_url: str | None, detail_url: str | None,
-    target_url: str | None, started_label: str | None,
+    target_url: str | None, started_label: str | None, allow_range_switch: bool = True,
 ) -> dict[str, Any]:
     """确认「播放器换了内容」是否为站点连播到期望的下一集。
 
@@ -771,8 +807,9 @@ def confirm_swapped_episode(
     if recorded is None:
         return {"confirmed": False, "reason": "recorded_identity_unknown",
                 "expected": None, "current": _key_payload(inventory.get("hero"))}
-    inventory, _range_note = ensure_episode_listed(page, recorded[0], recorded[1] + 1,
-                                                   inventory=inventory)
+    if allow_range_switch:
+        inventory, _range_note = ensure_episode_listed(page, recorded[0], recorded[1] + 1,
+                                                       inventory=inventory)
     nxt = compute_next(recorded, inventory["entries"], inventory["seasons"],
                        ranges=inventory["ranges"])
     if nxt is not None and "incomplete" in nxt:
@@ -881,6 +918,7 @@ def _check_cancelled(controls: Any) -> None:
 
 def _locate_current_by_entry(
     page: Page, inventory: dict[str, Any], *detail_urls: str | None,
+    check: Callable[[], None] | None = None,
 ) -> tuple[dict[str, Any], tuple[int, int] | None]:
     """起播锚点不在当前渲染段时，逐段扫描找回它在清单里的位置（长季）。
 
@@ -893,12 +931,16 @@ def _locate_current_by_entry(
     if not known_ids:
         return inventory, None
     for span in inventory["ranges"]:
+        if check is not None:
+            check()
         if span == inventory.get("range_selected"):
             continue
         clicked = select_episode_range(page, inventory, span)
         if not clicked.get("clicked"):
             continue
         for _ in range(RANGE_POLLS):
+            if check is not None:
+                check()
             page.wait_for_timeout(RANGE_POLL_MS)
             inventory = read_inventory(page)
             current = identify_episode(inventory, *detail_urls, hero_fallback=False)
@@ -907,11 +949,10 @@ def _locate_current_by_entry(
     return inventory, None
 
 
-def advance_episode(
+def prepare_next_target(
     page: Page,
     controls: Any,
     *,
-    pause: bool,
     previous_id: str | None = None,
     season_url: str | None = None,
     detail_url: str | None = None,
@@ -919,7 +960,7 @@ def advance_episode(
     started_label: str | None = None,
     current_entry_url: str | None = None,
 ) -> dict[str, Any]:
-    """回季页推导下一集、从入口起播并（按需）暂停在起点，返回落地集身份。
+    """回季页推导下一集并**冻结目标**（身份与元数据），不导航去集入口。
 
     季内无 E+1 时跳下一季（下一季 E1）；季选择器也没有下一季 → ``no_next_episode``。
     注意 None 只代表「页面未提供」，不等价全剧完结（详情页无完结标记，实测）。
@@ -937,6 +978,12 @@ def advance_episode(
     所以这里把三个通道按可靠性排序：起播锚点 → ``started_label``，**不再回退 hero**
     （``hero_fallback=False``）：都解析不出就报 ``episode_identity_unknown`` 转人工，
     而不是靠已经翻转的指针猜一集然后跳集。
+
+    返回冻结的下一集目标：``season`` / ``episode`` / ``detail_id`` / ``entry_url``
+    加随目标一起冻结的元数据（``media`` / ``range`` / ``range_note`` / ``inventory``）。
+    ``detail_id`` 由**将要导航的入口地址**推导，与 ``_launch_entry`` 的落地复核同源；
+    ``launch_next_target`` 只消费这些冻结字段，绝不重读清单、不重算下一集。
+    ``previous_id`` 仅为适配器签名对齐而保留（worker 总是传满，见 providers 契约）。
     """
     # 片尾自动连播可能已把别的节目放出来：先停住再回详情页。
     # best_effort：片尾站点会重挂 MSE 源（dur 变回 null），那一刻读不到正片并不等于
@@ -979,7 +1026,8 @@ def advance_episode(
     if current is None:
         # 起播锚点不在当前渲染段（长季）：逐段扫描找回集号，再判未知。
         inventory, current = _locate_current_by_entry(
-            page, inventory, current_entry_url, detail_url, target_url)
+            page, inventory, current_entry_url, detail_url, target_url,
+            check=lambda: _check_cancelled(controls))
     if current is None:
         raise CommandError(
             "episode_identity_unknown",
@@ -992,7 +1040,8 @@ def advance_episode(
         )
     inventory, range_note = ensure_episode_listed(
         page, current[0], current[1] + 1, inventory=inventory,
-        reload=(lambda: _reload_season_page(page, season_url)) if season_url else None)
+        reload=(lambda: _reload_season_page(page, season_url)) if season_url else None,
+        polls=RANGE_TARGET_POLLS)
     _check_cancelled(controls)
     nxt = compute_next(current, inventory["entries"], inventory["seasons"],
                        ranges=inventory["ranges"])
@@ -1052,17 +1101,76 @@ def advance_episode(
             "The next episode entry URL is not usable.",
             {"href": safe_url(href)},
         )
+    # 目标身份在此冻结：detail_id 由将要导航的入口地址推导（与 _launch_entry 的
+    # 落地复核同源），launch 阶段不再重读页面清单、不重算下一集。
+    detail_id = entry_detail_id(entry_url)
     # 剧名在导航前读：此时页面还是季页，标题里才有「剧名 + 季号」
     display = _page_title(page)
-    landed = _launch_entry(page, controls, entry_url, pause=pause)
     return {
-        "anchor": {"season": season, "episode": episode,
-                   "detail_id": landed["detail_id"], "entry_url": entry_url},
-        "position_seconds": landed["position_seconds"],
+        "season": season,
+        "episode": episode,
+        "detail_id": detail_id,
+        "entry_url": entry_url,
         "media": _media_payload(display, season=season, episode=episode,
                                 inventory=inventory),
-        "mechanism": "entry_url",
         "range": range_note.get("range"),
         "range_note": range_note,
         "inventory": hydration,
     }
+
+
+def launch_next_target(
+    page: Page,
+    controls: Any,
+    target: dict[str, Any],
+    *,
+    pause: bool,
+) -> dict[str, Any]:
+    """按 ``prepare_next_target`` 冻结的目标从集入口起播，返回落地集身份。
+
+    只消费 ``target`` 里的冻结字段（入口地址与集 ID 已在 prepare 定死）：不重读
+    清单、不重算下一集；落地复核沿用 ``_launch_entry``（导航 → 等待 → 按需暂停
+    → 落地集 ID 与入口一致，不一致报 ``episode_landing_mismatch``），取消检查在
+    导航前做一次。返回形状与旧 ``advance_episode`` 的落地字典一致：
+    ``{"anchor": {…}, "position_seconds": …, "media": {…}, "mechanism": "entry_url",
+    "range": …, "range_note": …, "inventory": …}``。
+    """
+    _check_cancelled(controls)
+    landed = _launch_entry(page, controls, target["entry_url"], pause=pause)
+    return {
+        "anchor": {"season": target["season"], "episode": target["episode"],
+                   "detail_id": landed["detail_id"], "entry_url": target["entry_url"]},
+        "position_seconds": landed["position_seconds"],
+        "media": target["media"],
+        "mechanism": "entry_url",
+        "range": target.get("range"),
+        "range_note": target.get("range_note"),
+        "inventory": target.get("inventory"),
+    }
+
+
+def advance_episode(
+    page: Page,
+    controls: Any,
+    *,
+    pause: bool,
+    previous_id: str | None = None,
+    season_url: str | None = None,
+    detail_url: str | None = None,
+    target_url: str | None = None,
+    started_label: str | None = None,
+    current_entry_url: str | None = None,
+) -> dict[str, Any]:
+    """片尾切集整链（向后兼容的组合入口，行为不变）：先 prepare 再 launch。
+
+    ``prepare_next_target`` 推导并冻结下一集（身份 + 元数据），
+    ``launch_next_target`` 只按冻结目标从集入口起播并（按需）暂停在起点。
+    签名是 worker 适配器的契约（``providers.EpisodeAdapter``）：worker 总是传满
+    全部关键字参数，没用到也必须接收。失败一律抛 ``CommandError``，由 worker
+    发人工事件并挡住下一次 ``monitor/start``。
+    """
+    target = prepare_next_target(
+        page, controls, previous_id=previous_id, season_url=season_url,
+        detail_url=detail_url, target_url=target_url, started_label=started_label,
+        current_entry_url=current_entry_url)
+    return launch_next_target(page, controls, target, pause=pause)

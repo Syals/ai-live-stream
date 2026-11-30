@@ -382,7 +382,7 @@
     "/v1/sessions/{session_id}/monitor/start": {
       "post": {
         "summary": "启动播放监控生命周期",
-        "description": "确认（或驱动）正片推进，可选先回到开头、进全屏，然后进入 `monitoring` 态并周期采样，发 `monitor_started` 事件。\n\n### 请求参数（requestBody，全部可省略）\n\n| 参数 | 类型 | 必填 | 默认值 | 说明 |\n| --- | --- | --- | --- | --- |\n| `start_mode` | string | 否 | `resume` | `resume`（默认）：从当前位置直接确认推进，不做 seek。`from_start`：启动/确认播放后**先暂停、再 seek 回开头**，随后读落点 → 等进度栏自然消退 → 恢复播放（暂停与恢复都**先试零输入事件的** `video.pause()`/`video.play()`，不可用才退回原生 `mouse.move` + `Space`，因为按键必然把进度条重新唤出；暂停必须在 seek 之前：播放态拖动期间位置按 1.00x 继续走，落点读数就不准）；落点不在开头（>5 秒 + 已播时长）→ `start_from_beginning_failed`（details 带 `seek_result`/`after_seek`）；**机制失败（`scrubber_not_found` 等）但落点已在开头时不再报错**，只把 `mechanism` 记成 `already_at_start`、原 `seek_result` 留在元数据里（2026-11-14 实测：`?autoplay=1` 重播后控件条整条没渲染，位置 4.88/5.02 秒却被报成 422） |\n| `fullscreen` | boolean | 否 | 继承会话意图 | 省略即沿用 `POST /v1/sessions`（或上一轮 `monitor/start`）的取值。`true` 时在窗口归位后**立即**保证一次浏览器级 F11，并在报 `monitor_started` 前再保证一次（F11 是 toggle，已在全屏时零动作、零等待）。验收：innerHeight 增幅 ≥60 且无 document.fullscreenElement；失败 → `fullscreen_failed`（details 带几何与窗口矩形）。显式 `false` 只清除记录，不会主动退出已有全屏。非 boolean → `invalid_fullscreen` |\n| `sample_interval_seconds` | number | 否 | `5.0` | 监控采样间隔（秒）。取值 `2.0`–`60.0`，越界或非数字 → `invalid_interval`。决定 `playback_heartbeat` 的频率 |\n| `session_id` | string | 否 | — | 会话校验用；**path 参数优先**，一般不用传 |\n\n### 行为要点\n\n- **中断自动恢复**：存在同 provider + 同观看档案的上次中断目标时，自动导航回该 `detail_url` 再启动，调用方不需要传 URL。`aws` 例外：先识别当前页面上的选择，识别成功就不导航（见 §4.2）；识别失败才回退恢复导航，仍认不出则 `selection_identity_unknown`。\n- **`aws` 启动身份门（2026-11 实机）**：有正片在播时先 `Escape` 关播放器回详情页，读「主按钮季集 → 集清单唯一入口」得到内容身份，再从该集入口（`?autoplay=1`）重播；进入监控前核对落地集 ID 与手动播放时的时长基线，任一不一致即拒绝启动（`selection_landing_mismatch` / `selection_duration_mismatch` / `selection_landing_unverified`）。实测 Reacher T1E6：主按钮 `Reanudar T1 E6` → 入口 `0H4W2OA5VRCYD2C8QQEI120SGY` → 落地同 ID、时长 3021s = 3021s。无正片在播时沿用详情页主按钮作为选择；单片/电影页用页面 `/detail/<id>` 作为锚点。**关播放器是辅助动作**（2026-11-14 实测：`activeElement=#dv-web-player-3`、`hasFocus=true`，两次 Escape + 中心点击对播放器零效果）：关不掉**不单独判失败**，继续用详情页 DOM 识别，识别成功就继续启动并在 `metadata.selection` 带 `player_close_skipped=true`；只有“关不掉 **且** 认不出”才报 `player_not_closed`（details 同时带两层现场）。\n- **`netflix` 启动身份门**：`/watch/<id>` 即内容，不关播放器也不重播；不是 watch 页就不启动。与 `aws` 共用同一套错误上下文与 `metadata.selection`，区别是 `source=watch_url` 且不带季/集号。\n- 启动前会用会话的 `display_target` **重新归位窗口**（失败 → `display_target_failed`）。\n- 会话意图为全屏时，**F11 紧跟这次归位**发出（`SetWindowPos` 会把全屏窗口缩回工作区），报 started 前再保证一次。\n- 监控期间每拍做一次只读几何判定（客户区高度 vs 窗口当前所属显示器高度，不夺前台、不发按键）；发现全屏掉了最多补按 3 次 F11 并发 `fullscreen_restore`，3 次都失败只发一次 `fullscreen_unrecoverable` 并停手（人工退出全屏不该被无休止抢回来）。窗口身份不唯一时不按键也不消耗额度。**全屏丢失不会升级成播放中断**（`playback_interrupted` 只反映播放故障）。\n- `auto_play=false` 的站点（`hbo`/`netflix`/`disneyplus`）**不点播放入口**，只确认正片已在推进：已在播放 → `play_action=confirm_human_playback`；未在播放 → `manual_selection_required`（`details` 带 `auto_play` 与 `episode_prepared`；后者仅表示状态机曾备好下一集，不证明错误原因）。注意 `auto_play` 不约束播放器控件与切集控件：正片暂停时先机械恢复（`resume_paused_playback`），片尾切集时也会点站点自己的「下一集」。\n- `aws`（`auto_play=true`）：已在播放 → `already_playing`（不会重复点入口造成二次导航）；否则自动点播放入口（找不到 → `play_trigger_not_found`）。\n- 状态机约束：已在监控 → `monitor_already_running`；处于 `interrupted_waiting` → `monitor_stop_required`（必须先 monitor/stop）；Agent 自主恢复接管中 → HTTP 层 **409** `agent_owns_recovery`。\n- 参数/状态校验失败时状态回退到 `browser_open`，浏览器保持打开。\n- `monitor/stop` 可取消进行中的启动：报 `start_cancelled`。\n\n### 响应 `data` 字段（MonitorStartData = SessionData + metadata）\n\n| 字段 | 类型 | 说明 |\n| --- | --- | --- |\n| （继承 SessionData 全部字段） | — | 此时 `state=monitoring`、`monitoring=true` |\n| `metadata.provider` | string | 本轮 provider |\n| `metadata.detail_url` | string | 本轮监控目标 URL（已脱敏去 query） |\n| `metadata.title` | string\\|null | 页面标题 |\n| `metadata.feature_player` | object | 正片播放器快照（`t`/`paused`/`ready`/`duration` 等，随 provider 略异） |\n| `metadata.viewing_profile` | string\\|null | 观看档案指纹 |\n| `metadata.widevine` | object | Widevine CDM 报告 |\n| `metadata.play_action` | object | 本轮播放动作：`action`（`already_playing` / `resume_paused_playback` / `confirm_human_playback` / `click_play_trigger` / `launch_confirmed_selection`，附 `label`/`input`）+ `start_mode` + 可选 `seek_to_start`（`mechanism`（`drag`/`restart_button`/`player_api`/`media_element`/`none`，**机制没做成但落点达标时为 `already_at_start`**）/ `seek_mechanism_failed` / `seek_result`（仅上面那种降级才出现，原样保留 `ok=false` 与候选；`seek_mechanism_failed=true` 时 `controls_hidden` 只表示「读探针时控件不可见」，可能是从未挂载，`controls_fade_seconds` 接近 0，不得读作「消退过」）/ `landed_at_start` / `after_seek_position` / `paused_before_wait` / `pause_mechanism` / `controls_hidden` / `controls_fade_seconds` / `resumed` / `resume_mechanism` / `resume_fallback_reason`）+ `position_for_landing` / `position_source` / `site_landing`）+ 可选 `fullscreen` |\n| `metadata.start_mode` | string | 本轮生效的 `start_mode` |\n| `metadata.selection` | object\\|null | 启动身份确认结果。`aws`：`season`/`episode`/`detail_id`（内容身份权威键）、`source`（`hero_inventory` = 剧集页主按钮+集清单；`detail_page` = 单片/电影页自身 ID）；`netflix`：`detail_id` = `/watch/<id>`、`source=watch_url`。公共字段：`show_title`、`detail_url`（识别时所在页）、`landed_detail_id`（重播/确认时）、`duration_before`/`duration_after`/`duration_consistent`、`played_before`、`player_close_skipped`（`true` = 覆盖层关不掉但身份仍读到了，启动照样继续；此时另带 `player_close_error` 的 `code`/`attempts`/`dom`）。其余站点为 `null` |",
+        "description": "确认（或驱动）正片推进，可选先回到开头、进全屏，然后进入 `monitoring` 态并周期采样，发 `monitor_started` 事件。\n\n### 请求参数（requestBody，全部可省略）\n\n| 参数 | 类型 | 必填 | 默认值 | 说明 |\n| --- | --- | --- | --- | --- |\n| `start_mode` | string | 否 | `resume` | `resume`（默认）：从当前位置直接确认推进，不做 seek。`from_start`：启动/确认播放后**先暂停、再 seek 回开头**，随后读落点 → 等进度栏自然消退 → 恢复播放（暂停与恢复都**先试零输入事件的** `video.pause()`/`video.play()`，不可用才退回原生 `mouse.move` + `Space`，因为按键必然把进度条重新唤出；暂停必须在 seek 之前：播放态拖动期间位置按 1.00x 继续走，落点读数就不准）；落点不在开头（>5 秒 + 已播时长）→ `start_from_beginning_failed`（details 带 `seek_result`/`after_seek`）；**机制失败（`scrubber_not_found` 等）但落点已在开头时不再报错**，只把 `mechanism` 记成 `already_at_start`、原 `seek_result` 留在元数据里（2026-11-14 实测：`?autoplay=1` 重播后控件条整条没渲染，位置 4.88/5.02 秒却被报成 422） |\n| `fullscreen` | boolean | 否 | 继承会话意图 | 省略即沿用 `POST /v1/sessions`（或上一轮 `monitor/start`）的取值。`true` 时在窗口归位后**立即**保证一次浏览器级 F11，并在报 `monitor_started` 前再保证一次（F11 是 toggle，已在全屏时零动作、零等待）。验收：innerHeight 增幅 ≥60 且无 document.fullscreenElement；失败 → `fullscreen_failed`（details 带几何与窗口矩形）。显式 `false` 只清除记录，不会主动退出已有全屏。非 boolean → `invalid_fullscreen` |\n| `sample_interval_seconds` | number | 否 | `5.0` | 监控采样间隔（秒）。取值 `2.0`–`60.0`，越界或非数字 → `invalid_interval`。决定 `playback_heartbeat` 的频率 |\n| `session_id` | string | 否 | — | 会话校验用；**path 参数优先**，一般不用传 |\n\n### 行为要点\n\n- **中断自动恢复**：存在同 provider + 同观看档案的上次中断目标时，自动导航回该 `detail_url` 再启动，调用方不需要传 URL。`aws` 例外：先识别当前页面上的选择，识别成功就不导航（见 §4.2）；识别失败才回退恢复导航，仍认不出则 `selection_identity_unknown`。\n- **`aws` 启动身份门（2026-11 实机）**：有正片在播时先 `Escape` 关播放器回详情页，读「主按钮季集 → 集清单唯一入口」得到内容身份，再从该集入口（`?autoplay=1`）重播；进入监控前核对落地集 ID 与手动播放时的时长基线，任一不一致即拒绝启动（`selection_landing_mismatch` / `selection_duration_mismatch` / `selection_landing_unverified`）。实测 Reacher T1E6：主按钮 `Reanudar T1 E6` → 入口 `0H4W2OA5VRCYD2C8QQEI120SGY` → 落地同 ID、时长 3021s = 3021s。无正片在播时沿用详情页主按钮作为选择；单片/电影页用页面 `/detail/<id>` 作为锚点。**关播放器是辅助动作**（2026-11-14 实测：`activeElement=#dv-web-player-3`、`hasFocus=true`，两次 Escape + 中心点击对播放器零效果）：关不掉**不单独判失败**，继续用详情页 DOM 识别，识别成功就继续启动并在 `metadata.selection` 带 `player_close_skipped=true`；只有“关不掉 **且** 认不出”才报 `player_not_closed`（details 同时带两层现场）。\n- **`netflix` 启动身份门**：`/watch/<id>` 即内容，不关播放器也不重播；不是 watch 页就不启动。与 `aws` 共用同一套错误上下文与 `metadata.selection`，区别是 `source=watch_url` 且不带季/集号。\n- 启动前会用会话的 `display_target` **重新归位窗口**（失败 → `display_target_failed`）。\n- 会话意图为全屏时，**F11 紧跟这次归位**发出（`SetWindowPos` 会把全屏窗口缩回工作区），报 started 前再保证一次。\n- 监控期间每拍做一次只读几何判定（客户区高度 vs 窗口当前所属显示器高度，不夺前台、不发按键）；发现全屏掉了最多补按 3 次 F11 并发 `fullscreen_restore`，3 次都失败只发一次 `fullscreen_unrecoverable` 并停手（人工退出全屏不该被无休止抢回来）。窗口身份不唯一时不按键也不消耗额度。**全屏丢失不会升级成播放中断**（`playback_interrupted` 只反映播放故障）。\n- `auto_play=false` 的站点（`hbo`/`netflix`/`disneyplus`）**不点播放入口**，只确认正片已在推进：已在播放 → `play_action=confirm_human_playback`；未在播放 → `manual_selection_required`（`details` 带 `auto_play` 与 `episode_prepared`；后者仅表示状态机曾备好下一集，不证明错误原因）。注意 `auto_play` 不约束播放器控件与切集控件：正片暂停时先机械恢复（`resume_paused_playback`），片尾切集时也会点站点自己的「下一集」。\n- `aws`（`auto_play=true`）：已在播放 → `already_playing`（不会重复点入口造成二次导航）；否则自动点播放入口（找不到 → `play_trigger_not_found`）。\n- 状态机约束：已在监控 → `monitor_already_running`；处于 `interrupted_waiting` → `monitor_stop_required`（必须先 monitor/stop）；Agent 自主恢复接管中 → HTTP 层 **409** `agent_owns_recovery`。\n- 参数/状态校验失败时状态回退到 `browser_open`，浏览器保持打开。\n- `monitor/stop` 可取消进行中的启动：报 `start_cancelled`。\n\n### 响应 `data` 字段（MonitorStartData = SessionData + metadata）\n\n| 字段 | 类型 | 说明 |\n| --- | --- | --- |\n| （继承 SessionData 全部字段） | — | 此时 `state=monitoring`、`monitoring=true` |\n| `metadata.provider` | string | 本轮 provider |\n| `metadata.detail_url` | string | 本轮监控目标 URL（已脱敏去 query） |\n| `metadata.title` | string\\|null | 页面标题 |\n| `metadata.feature_player` | object | 正片播放器快照（`t`/`paused`/`ready`/`duration` 等，随 provider 略异） |\n| `metadata.viewing_profile` | string\\|null | 观看档案指纹 |\n| `metadata.widevine` | object | Widevine CDM 报告 |\n| `metadata.play_action` | object | 本轮播放动作：`action`（`already_playing` / `resume_paused_playback` / `confirm_human_playback` / `click_play_trigger` / `launch_confirmed_selection`，附 `label`/`input`）+ `start_mode` + 可选 `seek_to_start`（`mechanism`（`drag`/`restart_button`/`player_api`/`media_element`/`none`，**机制没做成但落点达标时为 `already_at_start`**）/ `seek_mechanism_failed` / `seek_result`（仅上面那种降级才出现，原样保留 `ok=false` 与候选；`seek_mechanism_failed=true` 时 `controls_hidden` 只表示「读探针时控件不可见」，可能是从未挂载，`controls_fade_seconds` 接近 0，不得读作「消退过」）/ `landed_at_start` / `after_seek_position` / `paused_before_wait` / `pause_mechanism` / `controls_hidden` / `controls_fade_seconds` / `resumed` / `resume_mechanism` / `resume_fallback_reason`）+ `position_for_landing` / `position_source` / `site_landing`）+ 可选 `fullscreen` |\n| `metadata.overlay` | object\\|null | 控件浮层抑制结果（仅 `netflix` / `disneyplus`，其他站 `null`）：`ok`（是否已证明生效）、`active`、`reason`（失败原因，如 `overlay_selector_miss:<选择器>`）、`rules`（逐条规则的命中数）。`ok=false` 不阻断启动，只表示录制画面会退回「有条子」。Disney+ 的注入按 shadow root 分开写入，控件条用 `opacity:0`、标题栏用涂白（保住季集坐标）|\n| `metadata.start_mode` | string | 本轮生效的 `start_mode` |\n| `metadata.selection` | object\\|null | 启动身份确认结果。`aws`：`season`/`episode`/`detail_id`（内容身份权威键）、`source`（`hero_inventory` = 剧集页主按钮+集清单；`detail_page` = 单片/电影页自身 ID）；`netflix`：`detail_id` = `/watch/<id>`、`source=watch_url`。公共字段：`show_title`、`detail_url`（识别时所在页）、`landed_detail_id`（重播/确认时）、`duration_before`/`duration_after`/`duration_consistent`、`played_before`、`player_close_skipped`（`true` = 覆盖层关不掉但身份仍读到了，启动照样继续；此时另带 `player_close_error` 的 `code`/`attempts`/`dom`）。其余站点为 `null` |",
         "operationId": "startPlaybackMonitor",
         "tags": [
           "Monitor"
@@ -533,6 +533,28 @@
                           "resumed_controls_hidden": true,
                           "resumed_controls_fade_seconds": 2.3
                         }
+                      },
+                      "overlay": {
+                        "ok": true,
+                        "active": true,
+                        "reason": null,
+                        "rules": [
+                          {
+                            "selector": ".controls-footer",
+                            "matched": 1,
+                            "roots": [11]
+                          },
+                          {
+                            "selector": "[data-qa=\"title-bug.container\"]",
+                            "matched": 1,
+                            "roots": [23]
+                          },
+                          {
+                            "selector": "[data-qa=\"toggle-mini-player.button-container\"]",
+                            "matched": 1,
+                            "roots": [24]
+                          }
+                        ]
                       },
                       "start_mode": "from_start"
                     }
@@ -1140,7 +1162,7 @@
     "/v1/debug": {
       "get": {
         "summary": "查看调试开关",
-        "description": "返回调试日志开关与四份审计日志路径。**无参数**。\n\n### 响应 `data` 字段（DebugSettings）\n\n| 字段 | 类型 | 说明 |\n| --- | --- | --- |\n| `enabled` | boolean | 调试日志当前是否开启 |\n| `log_path` | string | JSONL 调试日志绝对路径（本机用户运行目录；内容已脱敏：URL 去 query/fragment，不含 cookie） |\n| `event_log_path` | string | **事件日志**绝对路径（`playback-events.log`，与调试日志同目录）。逐行记录每个上报事件；心跳只记轻量版（无 snapshot）。只记“发出去”的事实，不跟踪宿主是否接受。**常开，不受 `enabled` 影响** |\n| `event_log_enabled` | boolean | 事件日志是否常开；当前恒为 `true` |\n| `requests_log_path` | string | **命令审计日志**绝对路径（`playback-requests.log`）。逐行记录改状态的命令：`method`、`params` 摘要、`origin`（`host`/`agent`）、`client`（TCP 来源 `ip:port`）、`queued_behind`、`waited_ms`（入队到开始执行的等待）、`duration_ms`、`state_before`/`state_after`、错误码。只读轮询成功不记、失败照记。**常开** |\n| `faults_log_path` | string | **故障日志**绝对路径（`playback-faults.log`）。只记“程序无法自行继续”的时刻：`playback_interrupted`、`manual_intervention`、`command_failed`、`command_timeout`（含核心线程栈）、`thread_exception`、`worker_start_failed`。**常开** |\n| `log_rotation_bytes` | integer | 四份日志共用的单文件上限（字节）；超过先滚成 `.1`/`.2` |\n| `log_rotation_backups` | integer | 四份日志共用的备份份数 |\n\n### 四份日志的分工\n\n- **调试** `playback-debug.log`：`enabled=true` 时的内部采样；`event_emitted`、`worker_start`、命令超时栈等取证行 `force=True`，开关关着也写。\n- **事件** `playback-events.log`：每个上报事件一行（心跳无 snapshot）。\n- **命令** `playback-requests.log`：谁在什么时候发了哪条命令 —— `monitor/stop` 的归因唯一依靠它（访问日志只进 stderr，冻结成 exe 后是宿主的管道）。\n- **故障** `playback-faults.log`：中断/人工介入/命令失败与超时/未捕获异常，带当时的快照与栈。\n",
+        "description": "返回调试日志开关与四份审计日志路径。**无参数**。\n\n### 响应 `data` 字段（DebugSettings）\n\n| 字段 | 类型 | 说明 |\n| --- | --- | --- |\n| `enabled` | boolean | 调试日志当前是否开启 |\n| `log_path` | string | JSONL 调试日志绝对路径，位于 `log_directory`（`<log_root>/current/`）下；内容已脱敏：URL 去 query/fragment，不含 cookie |\n| `event_log_path` | string | **事件日志**绝对路径（`playback-events.log`，与调试日志同目录）。逐行记录每个上报事件；心跳只记轻量版（无 snapshot）。只记“发出去”的事实，不跟踪宿主是否接受。**常开，不受 `enabled` 影响** |\n| `event_log_enabled` | boolean | 事件日志是否常开；当前恒为 `true` |\n| `requests_log_path` | string | **命令审计日志**绝对路径（`playback-requests.log`）。逐行记录改状态的命令：`method`、`params` 摘要、`origin`（`host`/`agent`）、`client`（TCP 来源 `ip:port`）、`queued_behind`、`waited_ms`（入队到开始执行的等待）、`duration_ms`、`state_before`/`state_after`、错误码。只读轮询成功不记、失败照记。**常开** |\n| `faults_log_path` | string | **故障日志**绝对路径（`playback-faults.log`）。只记“程序无法自行继续”的时刻：`playback_interrupted`、`manual_intervention`、`command_failed`、`command_timeout`（含核心线程栈）、`thread_exception`、`worker_start_failed`。**常开** |\n| `log_root` | string \\| null | 审计日志根目录 `<运行目录>/debug-log`（打包成 exe 时是 exe 同目录；开发态是 `%LOCALAPPDATA%/ai-live-stream`）。`null` 只出现在离线测试骨架 |\n| `log_directory` | string \\| null | 正在写的那一段日志的目录（`log_root/current`）；四份日志都在这里面 |\n| `log_segment_started_at` | string \\| null | 本段起点（UTC ISO 8601）；归档时写进 `archive.json` 的 `segment_started_at_utc` |\n| `archive_trigger_events` | array[string] | 触发段截断的事件：`playback_interrupted` / `manual_intervention_required` / `next_episode_missing` / `worker_error` / `browser_closed` |\n| `archive_incident_active` | boolean | 同一事故已切过段：再次出现的停录事件不再切出新目录，直到 `browser_opened` / `monitor_started` / `monitor_reset` |\n| `archives` | object | 归档统计：`count` / `bytes` / `latest` / `oldest`。**只统计不清理**（归档永不自动删除） |\n| `last_log_archive` | object \\| null | 最近一次归档结果：`archived` / `reason`（`renamed`/`copied`/`copy_only`/`segment_empty`/`os_error`）/ `directory` / `files` |\n| `log_rotation_bytes` | integer | 四份日志共用的单文件上限（字节）；超过先滚成 `.1`/`.2` |\n| `log_rotation_backups` | integer | 四份日志共用的备份份数 |\n\n### 四份日志的分工\n\n- **调试** `playback-debug.log`：`enabled=true` 时的内部采样；`event_emitted`、`worker_start`、命令超时栈等取证行 `force=True`，开关关着也写。\n- **事件** `playback-events.log`：每个上报事件一行（心跳无 snapshot）。\n- **命令** `playback-requests.log`：谁在什么时候发了哪条命令 —— `monitor/stop` 的归因唯一依靠它（访问日志只进 stderr，冻结成 exe 后是宿主的管道）。\n- **故障** `playback-faults.log`：中断/人工介入/命令失败与超时/未捕获异常，带当时的快照与栈。\n\n### 目录布局与段截断\n\n保存单元是目录：`<log_root>/current/` 是正在写的那一段。宿主会停止录制的事件\n（`archive_trigger_events`）发生时，该目录整体改名成\n`<北京时间戳>_<事件>[_<会话>]`（例如 `2026-11-23_14-05-31_playback_interrupted_aws-8770de2e`），\n并立即重建空的 `current/`；段内四份日志（含 `.1`/`.2` 备份）与一份 `archive.json`\n（事件、会话、站点、段起点、各文件字节数）一起留在归档目录里。\n\n- 路径字符串在归档前后**不变**（目录名固定 `current`），调用方可以缓存 `log_path`。\n- 同一事故只切一次：`playback_interrupted` 之后紧跟的 `browser_closed` 不再多切一个目录。\n- 段内没有任何内容时不产生空目录（`reason=segment_empty`）。\n- 归档失败不阻断事件上报：改名被占用时先复制再清空（`copied`），连清空都失败记为\n  `copy_only`（证据重复而非丢失）。\n- 归档目录**永不自动删除**，占用看 `archives.bytes`。升级前根目录里的旧\n  `playback-*.log` 原地保留，不会自动搬进 `debug-log/`。\n",
         "operationId": "getDebugSettings",
         "tags": [
           "System"
@@ -1171,13 +1193,42 @@
                   "ok": true,
                   "data": {
                     "enabled": false,
-                    "log_path": "C:\\Users\\me\\AppData\\Local\\ai-live-stream\\playback-debug.jsonl",
-                    "event_log_path": "C:\\Users\\me\\AppData\\Local\\ai-live-stream\\playback-events.log",
+                    "log_path": "C:\\Users\\me\\AppData\\Local\\ai-live-stream\\debug-log\\current\\playback-debug.log",
+                    "event_log_path": "C:\\Users\\me\\AppData\\Local\\ai-live-stream\\debug-log\\current\\playback-events.log",
                     "event_log_enabled": true,
-                    "requests_log_path": "C:\\Users\\me\\AppData\\Local\\ai-live-stream\\playback-requests.log",
-                    "faults_log_path": "C:\\Users\\me\\AppData\\Local\\ai-live-stream\\playback-faults.log",
+                    "requests_log_path": "C:\\Users\\me\\AppData\\Local\\ai-live-stream\\debug-log\\current\\playback-requests.log",
+                    "faults_log_path": "C:\\Users\\me\\AppData\\Local\\ai-live-stream\\debug-log\\current\\playback-faults.log",
                     "log_rotation_bytes": 8388608,
-                    "log_rotation_backups": 2
+                    "log_rotation_backups": 2,
+                    "log_root": "C:\\Users\\me\\AppData\\Local\\ai-live-stream\\debug-log",
+                    "log_directory": "C:\\Users\\me\\AppData\\Local\\ai-live-stream\\debug-log\\current",
+                    "log_segment_started_at": "2026-11-23T05:00:00+00:00",
+                    "archive_trigger_events": [
+                      "playback_interrupted",
+                      "manual_intervention_required",
+                      "next_episode_missing",
+                      "worker_error",
+                      "browser_closed"
+                    ],
+                    "archive_incident_active": false,
+                    "archives": {
+                      "count": 2,
+                      "bytes": 184320,
+                      "latest": "2026-11-23_14-05-31_playback_interrupted_aws-8770de2e",
+                      "oldest": "2026-11-23_10-12-08_manual_intervention_required_aws-8770de2e"
+                    },
+                    "last_log_archive": {
+                      "archived": true,
+                      "reason": "renamed",
+                      "directory": "C:\\Users\\me\\AppData\\Local\\ai-live-stream\\debug-log\\2026-11-23_14-05-31_playback_interrupted_aws-8770de2e",
+                      "files": [
+                        "playback-debug.log",
+                        "playback-debug.log.1",
+                        "playback-events.log",
+                        "playback-requests.log",
+                        "playback-faults.log"
+                      ]
+                    }
                   },
                   "protocol": "prime-video-api/v1"
                 }
@@ -1828,6 +1879,11 @@
             "type": "object",
             "description": "本轮播放动作。`action`：`already_playing`（正片已在推进，避免重复点入口）/ `resume_paused_playback`（详情页正片处于暂停 → 先机械解锁再确认推进，附 `control`）/ `launch_confirmed_selection`（`aws` 身份门确认后从集入口 `?autoplay=1` 重播，附 `label`/`entry_url`）/ `confirm_human_playback`（auto_play=false 站点确认人工已点播放）/ `click_play_trigger`（aws 自动点入口，附 `label` 与 `input` 点击明细）；另带 `start_mode`、可选 `seek_to_start`（`mechanism`（机制没做成但落点达标时为 `already_at_start`） / `seek_mechanism_failed` / `seek_result`（仅上述降级出现；`seek_mechanism_failed=true` 时 `controls_hidden` 只表示「探针时不可见」，可能从未挂载，`controls_fade_seconds` 接近 0 不代表消退过） / `landed_at_start` / `after_seek_position` / `paused_before_wait` / `pause_mechanism`（`media_element` 或 `native_key`）/ `controls_hidden` / `controls_fade_seconds` / `resumed` / `resume_mechanism` / `resume_fallback_reason`（静默路径失败原因，静默成功时为 null）/ `resumed_controls_hidden` / `resumed_controls_fade_seconds`（恢复之后再等一次消退的结果；Netflix 实测「暂停→播放」必唤出进度条，~2.2s 自消）/ `position_for_landing`（落点判据实际用到的位置）/ `position_source`（`site_progress_bar`=站点 ARIA 滑块；`element_clock`=元素时钟；Disney+ 的元素时钟与画面脱节）/ `site_landing`（站点读数原文））与可选 `fullscreen`（F11 几何证据 before/after/window）"
           },
+          "overlay": {
+            "type": "object",
+            "nullable": true,
+            "description": "控件浮层视觉抑制的实际结果（仅 netflix / disneyplus 装配；其他站为 null）。`ok=true` 才表示本次抑制已证明生效；`active` 表示样式是否处于注入态；`reason` 非空即失败（典型值 `overlay_selector_miss:<选择器>`、`overlay_no_rules`、`evaluate_failed:<异常类名>`）；`rules` 是逐条规则的命中数 `[{selector, matched, roots}]`——站点改版导致选择器失效时可直接看出是哪一条。失败不阻断启动，只意味着录制画面会退回「有条子」"
+          },
           "start_mode": {
             "type": "string",
             "enum": [
@@ -2258,14 +2314,14 @@
           },
           "log_path": {
             "type": "string",
-            "description": "JSONL 调试日志绝对路径。内容已脱敏：URL 去 query/fragment，不含 cookie、请求 query 或响应正文"
+            "description": "调试日志（playback-debug.log）绝对路径，位于 log_directory（<log_root>/current/）下；内容已脱敏：URL 去 query/fragment，不含 cookie"
           },
           "event_log_path": {
             "type": [
               "string",
               "null"
             ],
-            "description": "事件日志（playback-events.log）绝对路径，与调试日志同目录。逐行记录上报事件（event/data），只记“发出去”的事实；心跳记轻量版（无 snapshot）。常开，不受 enabled 影响"
+            "description": "事件日志（playback-events.log）绝对路径，位于 log_directory（<log_root>/current/）下，与调试日志同目录。逐行记录上报事件（event/data），只记“发出去”的事实；心跳记轻量版（无 snapshot）。常开，不受 enabled 影响"
           },
           "event_log_enabled": {
             "type": "boolean",
@@ -2276,14 +2332,77 @@
               "string",
               "null"
             ],
-            "description": "命令审计日志（playback-requests.log）绝对路径，与调试日志同目录。逐行记录每次改状态的命令：method/params 摘要/origin（host 或 agent）/client（TCP 来源）/入队与执行时刻/state_before/state_after/错误码。只读轮询成功不记、失败记。常开，不受 enabled 影响"
+            "description": "命令审计日志（playback-requests.log）绝对路径，位于 log_directory（<log_root>/current/）下，与调试日志同目录。逐行记录每次改状态的命令：method/params 摘要/origin（host 或 agent）/client（TCP 来源）/入队与执行时刻/state_before/state_after/错误码。只读轮询成功不记、失败记。常开，不受 enabled 影响"
           },
           "faults_log_path": {
             "type": [
               "string",
               "null"
             ],
-            "description": "故障日志（playback-faults.log）绝对路径，与调试日志同目录。只记「程序无法自行继续」的时刻：playback_interrupted、manual_intervention、command_failed、command_timeout（含 Worker 线程栈）、thread_exception、worker_start_failed。常开"
+            "description": "故障日志（playback-faults.log）绝对路径，位于 log_directory（<log_root>/current/）下，与调试日志同目录。只记「程序无法自行继续」的时刻：playback_interrupted、manual_intervention、command_failed、command_timeout（含 Worker 线程栈）、thread_exception、worker_start_failed。常开"
+          },
+          "log_root": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "审计日志根目录 <运行目录>/debug-log（打包态 = exe 同目录；开发态 = %LOCALAPPDATA%/ai-live-stream）"
+          },
+          "log_directory": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "正在写的那一段日志的目录 log_root/current；四份日志都在里面"
+          },
+          "log_segment_started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "本段起点（UTC ISO 8601）；归档时写进 archive.json 的 segment_started_at_utc"
+          },
+          "archive_trigger_events": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "触发段截断的事件：playback_interrupted / manual_intervention_required / next_episode_missing / worker_error / browser_closed"
+          },
+          "archive_incident_active": {
+            "type": "boolean",
+            "description": "同一事故已切过段：新的停录事件不再切目录，直到 browser_opened / monitor_started / monitor_reset"
+          },
+          "archives": {
+            "type": "object",
+            "description": "归档统计 {count, bytes, latest, oldest}；只统计不清理（归档永不自动删除）",
+            "properties": {
+              "count": {
+                "type": "integer"
+              },
+              "bytes": {
+                "type": "integer"
+              },
+              "latest": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "oldest": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "last_log_archive": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "最近一次归档结果 {archived, reason, directory, files}；reason 为 renamed/copied/copy_only/segment_empty/os_error"
           },
           "log_rotation_bytes": {
             "type": "integer",
