@@ -4,6 +4,14 @@ Run from the repo root:
     python tools/build_agent_exe.py
 
 Output: build/dist/playback_http_service/playback_http_service.exe
+
+The build exits 2 when the running interpreter lacks playwright or PyInstaller: PyInstaller
+skips modules it cannot resolve without failing, so a missing playwright still produces a
+"successful" bundle whose exe dies with ModuleNotFoundError on startup. It also refuses to
+run on a Python version other than BUILD_PYTHON, because the deployed _internal directory is
+only replaced together with the whole dist; swapping just the exe across minor versions
+fails with "Failed to load Python DLL".
+
 Smoke test:
     build/dist/playback_http_service/playback_http_service.exe --port 43182
     curl http://127.0.0.1:43182/v1/health   (expect ok=true, playwright_ready=true)
@@ -12,6 +20,7 @@ Smoke test:
 
 from __future__ import annotations
 
+import importlib
 import shutil
 import subprocess
 import sys
@@ -41,10 +50,40 @@ PYINSTALLER_ARGS = [
     str(ENTRY),
 ]
 
-# This miniconda's DLLs\\ OpenSSL copies are stale relative to the build _ssl.pyd
-# binds against at runtime (Library\\bin); the mismatch surfaces as
-# "DLL load failed while importing _ssl: 找不到指定的程序" only in the frozen app.
+# The deployed bundle in D:\look ships python314.dll (its _internal is only replaced when
+# the whole dist is copied), so a build from another minor version produces an exe that
+# cannot start next to it: "Failed to load Python DLL '...\python312.dll'".
+BUILD_PYTHON = (3, 14)
+
+# PyInstaller only warns about modules the build interpreter cannot resolve, so a missing
+# runtime dependency yields a bundle that starts and immediately dies on import (seen: no
+# playwright -> 21MB bundle -> ModuleNotFoundError at playback_http_service.py:30).
+REQUIRED_MODULES = ("playwright.sync_api", "PyInstaller")
+
+# Only relevant when building with a conda interpreter (its OpenSSL DLLs in Library\\bin are
+# what _ssl.pyd binds against); a python.org venv statically links its own copies, so this
+# is a no-op there.
 OPENSSL_DLLS = ("libcrypto-3-x64.dll", "libssl-3-x64.dll")
+
+
+def missing_requirements() -> list[str]:
+    """Return the build/runtime modules this interpreter cannot import."""
+    missing = []
+    for name in REQUIRED_MODULES:
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            missing.append(name)
+    return missing
+
+
+def unsupported_python() -> str | None:
+    """Return an explanation when this interpreter cannot produce a deployable exe."""
+    current = sys.version_info[:2]
+    if current == BUILD_PYTHON:
+        return None
+    expected = ".".join(str(part) for part in BUILD_PYTHON)
+    return f"this build needs Python {expected}.x, got {sys.version.split()[0]} ({sys.executable})"
 
 
 def fix_openssl_dlls() -> list[str]:
@@ -65,6 +104,21 @@ def fix_openssl_dlls() -> list[str]:
 def main() -> int:
     if sys.platform != "win32":
         print("This build targets Windows only.", file=sys.stderr)
+        return 2
+    missing = missing_requirements()
+    if missing:
+        print(f"missing dependency: {', '.join(missing)}", file=sys.stderr)
+        print(f"interpreter: {sys.executable}", file=sys.stderr)
+        print(
+            f'fix: "{sys.executable}" -m pip install -r requirements-dev.txt',
+            file=sys.stderr,
+        )
+        return 2
+    version_problem = unsupported_python()
+    if version_problem:
+        print(version_problem, file=sys.stderr)
+        print(f"BUILD_PYTHON in {Path(__file__).name} or the deployed _internal must change.",
+              file=sys.stderr)
         return 2
     BUILD.mkdir(exist_ok=True)
     completed = subprocess.run(

@@ -1,0 +1,13 @@
+# 开发/构建依赖。打包 exe 与跑测试都用这个文件：
+#   <python-3.14>\python.exe -m venv .venv
+#   ./.venv/Scripts/python.exe -m pip install -r requirements-dev.txt
+# 缺 playwright 时 PyInstaller 不会报错，只会产出一个启动即 ModuleNotFoundError 的 exe；
+# 换解释器小版本则会让新 exe 装不进现有线上 _internal。两者现在都由
+# tools/build_agent_exe.py 在打包前拦下。
+-r requirements.txt
+
+# tools/build_agent_exe.py 用当前解释器的 `-m PyInstaller` 打包
+pyinstaller==6.22.3
+
+# tests/ 与 tools/tests/ 用 pytest
+pytest==9.2.0

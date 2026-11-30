@@ -1,9 +1,8 @@
 """向 MFC 宿主推送一条合成事件，最小化验证「异常事件 → 停录 → Lark 通知」链路。
 
 背景：MFC（``MFCApplication1.exe``）在 ``POST /session/status`` 上接收 Agent 推来的事件，
-分类表见 ``MFCApplication1Dlg.cpp:ClassifyPlaybackEvent``。故障事件只有在 ``m_isRecording``
-为真时才会走到 ``NotifyRecordLark``，而 ``sendLarkWinHttp`` 不读响应体、也不记日志，
-所以「事件触发过但群里没消息」在现场无法区分是哪一个环节断的。
+分类表见 ``PlaybackEventState.h:ClassifyPlaybackEvent``。同一会话因片尾停录后 180 秒内，
+需要人工处理的故障仍可触发通知。宿主回执能区分处理分支，但不能证明 Lark 已收到。
 
 本工具只做一件事：把一条形状与 Agent 推送一致的合成事件打到宿主，并解读宿主的回执
 （回执本身就是分支证据）：
@@ -13,20 +12,28 @@
 | ``OK`` | 录制中且命中停录分支：已 PostMessage 停录，notify 为真的事件已调 NotifyRecordLark |
 | ``OK no-op: not recording`` | 没在录制，Lark 分支根本没进（最常见的原因） |
 | ``OK notice`` | ``fullscreen_unrecoverable`` 分支：不论录不录制都回这个，判不了录制门 |
+| ``OK notice: recording already stopped`` | 补告警已处理（此前录制已被停过）：通知函数已调，但不保证送达 |
 | ``OK no-op: recording`` | ``next_episode_ready`` 且正在录制：什么都没做 |
-| ``OK duplicate`` | event_id 被去重命中，换 ``--event-id`` 重试 |
+| ``OK duplicate`` | 该会话的 event_id 已经收过 |
+| ``OK no-op: session mismatch`` | 事件不属于当前会话 |
+| ``OK no-op: event already handled`` | 已处理该录制的停录或告警，无须重复操作 |
 
-注意：``OK`` 只说明宿主调用了通知函数，不证明 Lark 真的收到（发送结果不可见）。
+注意两条：
+
+* ``OK`` / ``OK notice: recording already stopped`` 只说明宿主调用了通知函数，不证明 Lark
+  真的收到（发送结果不可见）；后者语义是「补告警已处理，不保证送达」。
+* 宿主按 ``(session_id, event_id)`` 去重，保留最近 256 条；不同会话可复用编号。
+  实机验证须用 ``--session-id`` 指定当前测试录制会话，默认的 ``fake-session`` 不匹配。
 ``--watch-pid`` 用 netstat 采样宿主进程在推送前后是否真的向外连了 443，
 用来区分「WinHTTP 没发出去」和「发出去了但被 hook 拒绝」。
 
 用法::
 
     # 录制中验证通知（不打断录制）：fullscreen_unrecoverable 只告警不停录
-    python tools/push_fake_event.py --event fullscreen_unrecoverable
+    python tools/push_fake_event.py --event fullscreen_unrecoverable --session-id <session_id>
 
     # 复现真实故障路径（会停止当前录制）
-    python tools/push_fake_event.py --event playback_interrupted --classification playback_stalled
+    python tools/push_fake_event.py --event playback_interrupted --classification playback_stalled --session-id <session_id>
 """
 
 from __future__ import annotations
@@ -48,8 +55,7 @@ if isinstance(sys.stdout, io.TextIOWrapper):
 
 DEFAULT_URL = "http://127.0.0.1:2233/session/status"
 
-# 与 MFCApplication1Dlg.cpp:PlaybackEventPolicy 保持一致：
-# notify 只是「能不能发」，实际还会被 m_isRecording 门限制
+# 与宿主 PlaybackEventState.h 的事件分类保持一致。
 NOTIFY_EVENTS = {
     "manual_intervention_required",
     "worker_error",
@@ -121,9 +127,16 @@ def interpret(response: str, event: str) -> str:
     notifies = event in NOTIFY_EVENTS
     if "duplicate" in text.lower():
         return "event_id 被宿主去重命中：什么都没做。用 --event-id 换一个值重试。"
+    if text == "OK no-op: session mismatch":
+        return "会话不匹配：请用 --session-id 指定当前测试录制会话。"
+    if text == "OK no-op: event already handled":
+        return "停录或告警已处理，本次未重复执行。"
     if "no-op: not recording" in text:
         return ("宿主没在录制，通知分支没有进入 —— 这就是「事件到了但群里没消息」的第一候选原因。"
                 "先在 MFC 里开始录制，再重跑本命令。")
+    if text == "OK notice: recording already stopped":
+        return ("补告警已处理：此前录制已被停过，本条按补告警走完了处理流程并调用了 NotifyRecordLark，"
+                "但发送结果不可见，不保证 Lark 送达（看群里消息或外连采样）。")
     if "no-op: recording" in text:
         return "宿主正在录制，next_episode_ready 分支什么都不做（不会发 Lark）。"
     if text == "OK notice":
@@ -150,11 +163,11 @@ class TcpWatcher(threading.Thread):
         self.seconds = seconds
         self.seen: dict[str, int] = {}
         self.samples = 0
-        self._stop = threading.Event()
+        self._stop_event = threading.Event()
 
     def run(self) -> None:
         deadline = time.monotonic() + self.seconds
-        while time.monotonic() < deadline and not self._stop.is_set():
+        while time.monotonic() < deadline and not self._stop_event.is_set():
             self.samples += 1
             for remote in self._remote_443():
                 self.seen[remote] = self.seen.get(remote, 0) + 1
@@ -165,7 +178,8 @@ class TcpWatcher(threading.Thread):
         return [remote for remote in rows if remote.endswith(":443")]
 
     def stop(self) -> None:
-        self._stop.set()
+        # 不能叫/遮蔽 ``_stop``：旧版 threading.Thread 内部同名句柄，会被覆盖后 join/stop 失灵
+        self._stop_event.set()
 
 
 def main() -> int:
@@ -182,7 +196,8 @@ def main() -> int:
     parser.add_argument("--position", type=float, default=20.0, help="中断位置秒（默认 20）")
     parser.add_argument("--detail-url", default="https://www.primevideo.com/detail/demo")
     parser.add_argument("--provider", default="aws")
-    parser.add_argument("--session-id", default="fake-session")
+    parser.add_argument("--session-id", default="fake-session",
+                        help="事件按 session_id 关联宿主当前会话；测试时请传当前真实会话 ID")
     parser.add_argument("--event-id", type=int, default=0,
                         help="事件号；省略则随机取一个 9 位数（避开宿主 256 条去重窗口）")
     parser.add_argument("--watch-pid", type=int, default=0,
@@ -236,8 +251,8 @@ def main() -> int:
 
     print(f"回执：HTTP {status} {text}")
     print("判读：" + interpret(text, args.event))
-    # "OK notice" 不论录不录制都一样，不能当「已调通知函数」的证据
-    notify_attempted = text.strip() == "OK" and args.event in NOTIFY_EVENTS
+    notify_attempted = (200 <= status < 300 and args.event in NOTIFY_EVENTS
+                        and text.strip() in {"OK", "OK notice: recording already stopped"})
 
     if watcher:
         # 通知走的是 detached 线程，TLS 握手可能比回执晚几百毫秒：把采样窗口跑满再收
@@ -251,15 +266,13 @@ def main() -> int:
             for remote, count in sorted(watcher.seen.items(), key=lambda pair: -pair[1]):
                 print(f"宿主外连 443：{remote}（{count}/{watcher.samples} 次采样命中）")
             if notify_attempted:
-                print("判读：宿主确实发起了 TLS 连接 → 发送动作有发生，问题在 hook 侧拒绝或群/机器人配置"
-                      "（发送结果没落盘，群消息或抓包才能定案）。")
+                print("判读：宿主已处理通知，并在采样期间有 443 外连；不能据此确认是 Lark 请求或群已收到。")
             else:
                 print("判读：回执说明不该发送，但出现了外连，需要核对事件分支（可能是其他后台请求）。")
         else:
             print(f"宿主 {elapsed:.1f}s 内没有任何到 443 的外连（采样 {watcher.samples} 次）。")
             if notify_attempted:
-                print("判读：宿主回执说已调通知函数，但没有外连 → 不是「群里没收到」，是 WinHTTP 自己没发出去"
-                      "（Hook URL 解析/代理/DLL）。")
+                print("判读：宿主回执表示已调用通知函数，但未采到 443 外连；无法据此确认发送结果。")
             else:
                 print("判读：本次回执说明根本没走到发送（未录制或被去重），没有外连是预期的。")
     return 0

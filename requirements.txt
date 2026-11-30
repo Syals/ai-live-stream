@@ -1,0 +1,13 @@
+# Agent 运行时依赖。
+#
+# 解释器必须是 Python 3.14：线上部署目录（D:\look）的 _internal 里是 conda 构建的
+# python314.dll，日常部署只替换 exe 与它配对。换小版本（3.12/3.15）构建出的 exe 会
+# "Failed to load Python DLL"，要换版本必须整目录替换，tools/build_agent_exe.py 因此
+# 会拒绝其他小版本（BUILD_PYTHON）。
+#
+# 浏览器用 Playwright channel 直接驱动本机已装的 Chrome / Edge（见 agent/pv_browser.py 的
+# BROWSERS），因此不需要跑 `playwright install` 下载 Chromium。
+#
+# playwright 版本对齐线上产物（D:\look\_internal\playwright-1.63.0.dist-info）：
+# 1.54（全局 Python 3.10 里那份）与 1.63 的 driver/协议不同，冻结时必须显式钉住。
+playwright==1.63.0
