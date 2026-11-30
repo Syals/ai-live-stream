@@ -97,6 +97,8 @@ EPISODE_INVENTORY_JS = r"""() => {
   const cards = document.querySelectorAll('li[data-testid="episode-list-item"]').length;
   const anchors = document.querySelectorAll('a[data-testid="episodes-playbutton"]').length;
   return {heroLabel, entries, seasons, ranges, cards, anchors,
+          documentTimeOrigin: performance.timeOrigin,
+          documentRoute: location.origin + location.pathname,
           rangeInputId: rangeInput ? (rangeInput.id || null) : null,
           rangeInputLabel: rangeInput
             ? (rangeInput.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim()
@@ -303,7 +305,15 @@ def parse_inventory(raw: dict[str, Any] | None) -> dict[str, Any]:
 
 def read_inventory(page: Any) -> dict[str, Any]:
     """读取当前详情页的剧集清单（只读 evaluate，失败由调用方处理）。"""
-    return parse_inventory(page.evaluate(EPISODE_INVENTORY_JS))
+    raw = page.evaluate(EPISODE_INVENTORY_JS)
+    inventory = parse_inventory(raw)
+    origin = (raw or {}).get("documentTimeOrigin")
+    if isinstance(origin, (int, float)):
+        inventory["document_time_origin"] = origin
+    route = (raw or {}).get("documentRoute")
+    if isinstance(route, str):
+        inventory["document_route"] = route
+    return inventory
 
 
 def inventory_has_entries(inventory: dict[str, Any]) -> bool:
@@ -372,21 +382,43 @@ def _as_span_list(span: tuple[int, int] | None) -> list[int] | None:
     return list(span) if span else None
 
 
-def _range_reading(inventory: dict[str, Any]) -> dict[str, Any]:
-    """等目标集时的一拍读数：选中段 + 卡片区间 + 入口条数。
+def _range_reading(inventory: dict[str, Any], *,
+                   target: tuple[int, int] | None = None) -> dict[str, Any]:
+    """只记清单摘要，不把入口 URL 写进切段审计。"""
+    entries = inventory.get("entries") or {}
+    reading = {"selected": _as_span_list(inventory.get("range_selected")),
+               "span": entries_span(inventory), "entries": len(entries)}
+    if target is not None:
+        reading.update(target_present=target in entries,
+                       document_time_origin=inventory.get("document_time_origin"))
+    return reading
 
-    切段被页面重渲染冲回默认段只有这里看得出来：``range_note`` 的 ``selected`` 是
-    点击时的快照、``listed`` 是结束时的结论，中间过程此前没有任何记录
-    （2026-11-24 20:51 的失败只能靠推）。
-    """
-    return {"selected": _as_span_list(inventory.get("range_selected")),
-            "span": entries_span(inventory),
-            "entries": len(inventory.get("entries") or {})}
+
+def _range_budget_ms(deadline: float | None, limit_ms: int) -> int:
+    if deadline is None:
+        return limit_ms
+    return max(0, min(limit_ms, int((deadline - time.monotonic()) * 1000)))
+
+
+def _range_guard(page: Page, route: str | None, deadline: float | None,
+                 check: Callable[[], None] | None,
+                 inventory: dict[str, Any] | None = None) -> str | None:
+    if check is not None:
+        check()
+    if route is not None and (safe_url(page.url) != route
+                              or (inventory or {}).get("document_route", route) != route):
+        return "page_changed"
+    if not _range_budget_ms(deadline, 1):
+        return "range_budget_exhausted"
+    return None
 
 
 def _wait_range_applied(page: Page, span: tuple[int, int], *,
                         target: tuple[int, int] | None = None,
-                        timeout_ms: float | None = None) -> dict[str, Any]:
+                        deadline: float | None = None,
+                        check: Callable[[], None] | None = None,
+                        route: str | None = None,
+                        ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """等「控件选中 span **且** 卡片换成该段」：点击成功/控件变化都不等于生效。
 
     2026-11-18 19:46 实机（Downloads/1，70 集一季）：控件读数曾变成 [25,48]，
@@ -394,25 +426,33 @@ def _wait_range_applied(page: Page, span: tuple[int, int], *,
     于是判成功，后 15 秒全在旧段里找 E41，报成 ``inventory_incomplete``。
 
     ``target`` 存在时，目标集已出现在清单里也算生效——卡片没完全换掉但目标已在
-    （DOM 新旧混杂）不应该被当成失败。``timeout_ms`` 为 None 时用模块常量（调用时
-    读取，测试可以把预算改小，失败路径不必真空转满 3 秒）。
+    （DOM 新旧混杂）不应该被当成失败。同拍返回清单，避免下一步只能重新读页面。
     """
-    budget = RANGE_SELECTED_TIMEOUT_MS if timeout_ms is None else timeout_ms
-    deadline = time.monotonic() + budget / 1000.0
-    evidence: dict[str, Any] = {"widget": False, "cards": False, "polls": 0,
-                                "selected": None, "entries_span": None}
+    local_deadline = time.monotonic() + RANGE_SELECTED_TIMEOUT_MS / 1000.0
+    if deadline is not None:
+        local_deadline = min(local_deadline, deadline)
     while True:
+        reason = _range_guard(page, route, deadline, check)
+        if reason:
+            return {"reason": reason}, None
         inventory = read_inventory(page)
-        evidence["polls"] += 1
-        evidence["selected"] = _as_span_list(inventory.get("range_selected"))
-        evidence["widget"] = inventory.get("range_selected") == span
-        evidence["cards"] = entries_in_span(inventory, span) or (
-            target is not None and target in inventory["entries"])
-        evidence["entries_span"] = entries_span(inventory)
-        evidence["applied"] = evidence["widget"] and evidence["cards"]
-        if evidence["applied"] or time.monotonic() >= deadline:
-            return evidence
-        page.wait_for_timeout(RANGE_SELECTED_POLL_MS)
+        reason = _range_guard(page, route, deadline, check, inventory)
+        if reason:
+            return {"reason": reason}, None
+        present = target is not None and target in inventory["entries"]
+        evidence = {"selected": _as_span_list(inventory.get("range_selected")),
+                    "widget": inventory.get("range_selected") == span,
+                    "cards": entries_in_span(inventory, span) or present,
+                    "entries_span": entries_span(inventory),
+                    "target_present": present,
+                    "document_time_origin": inventory.get("document_time_origin")}
+        # 片尾要的是这个已确认页面上的精确入口，控件回退不否决同拍读到的入口。
+        if (evidence["widget"] and evidence["cards"]) or (route is not None and present):
+            return evidence, inventory
+        wait_ms = _range_budget_ms(local_deadline, RANGE_SELECTED_POLL_MS)
+        if not wait_ms:
+            return evidence, None
+        page.wait_for_timeout(wait_ms)
 
 
 def _dismiss_range_listbox(page: Page) -> None:
@@ -436,6 +476,20 @@ def select_episode_range(page: Page, inventory: dict[str, Any],
                          span: tuple[int, int], *,
                          attempts: int = RANGE_SELECT_ATTEMPTS,
                          target: tuple[int, int] | None = None) -> dict[str, Any]:
+    """点选集区间，仅返回可公开的操作证据，不带集入口清单。"""
+    result, _inventory = _select_episode_range(page, inventory, span, attempts=attempts,
+                                               target=target)
+    return result
+
+
+def _select_episode_range(page: Page, inventory: dict[str, Any],
+                          span: tuple[int, int], *,
+                          attempts: int = RANGE_SELECT_ATTEMPTS,
+                          target: tuple[int, int] | None = None,
+                          deadline: float | None = None,
+                          check: Callable[[], None] | None = None,
+                          route: str | None = None,
+                          ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """原生点击区间下拉并选中 ``span``（长季的集卡片只在选中段里渲染）。
 
     实测（2026-11-13，Edge 网页窗口）：可见触发点是
@@ -459,41 +513,61 @@ def select_episode_range(page: Page, inventory: dict[str, Any],
                              "attempts": []}
     if label is None or not input_id:
         result["reason"] = "range_control_missing"
-        return result
+        return result, None
     trigger = f'label[for="{input_id}"]'
     option = f'a[aria-label="{label}"]'
     result["trigger"] = trigger
+    reason = _range_guard(page, route, deadline, check, inventory)
+    if reason:
+        return {**result, "reason": reason}, None
     if inventory.get("range_selected") == span and (
             entries_in_span(inventory, span)
             or (target is not None and target in inventory["entries"])):
         result.update(clicked=True, reused=True)
-        return result
+        return result, inventory
     for attempt in range(1, attempts + 1):
         try:
             if not _range_option_visible(page, option):
-                page.locator(trigger).first.click(timeout=RANGE_CLICK_TIMEOUT_MS)
-                page.wait_for_timeout(RANGE_OPTION_SETTLE_MS)
-            if not _range_option_visible(page, option):
+                reason = _range_guard(page, route, deadline, check)
+                if reason:
+                    return {**result, "reason": reason}, None
+                page.locator(trigger).first.click(timeout=max(1, _range_budget_ms(
+                    deadline, RANGE_CLICK_TIMEOUT_MS)))
+                settle_ms = _range_budget_ms(deadline, RANGE_OPTION_SETTLE_MS)
+                if settle_ms:
+                    page.wait_for_timeout(settle_ms)
+            visible = _range_option_visible(page, option)
+            reason = _range_guard(page, route, deadline, check)
+            if reason:
+                return {**result, "reason": reason}, None
+            if not visible:
                 result["attempts"].append({"attempt": attempt, "opened": False})
                 continue
-            page.locator(option).first.click(timeout=RANGE_CLICK_TIMEOUT_MS)
+            page.locator(option).first.click(timeout=max(1, _range_budget_ms(
+                deadline, RANGE_CLICK_TIMEOUT_MS)))
         except PlaywrightError as exc:
             result["attempts"].append({"attempt": attempt,
                                        "error": exc.__class__.__name__})
-            _dismiss_range_listbox(page)
+            reason = _range_guard(page, route, deadline, check)
+            if reason:
+                return {**result, "reason": reason}, None
+            if deadline is None:
+                _dismiss_range_listbox(page)
             continue
-        applied = _wait_range_applied(page, span, target=target)
-        result["attempts"].append({"attempt": attempt,
-                                   **{key: applied[key] for key in
-                                      ("widget", "cards", "selected", "entries_span")}})
-        if applied["applied"]:
-            result.update(clicked=True, widget=True, cards=True)
-            return result
+        applied, snapshot = _wait_range_applied(page, span, target=target, deadline=deadline,
+                                                check=check, route=route)
+        result["attempts"].append({"attempt": attempt, **applied})
+        if applied.get("reason"):
+            return {**result, "reason": applied["reason"]}, None
+        if snapshot is not None:
+            result.update(clicked=True, widget=applied["widget"], cards=applied["cards"])
+            return result, snapshot
     result["reason"] = ("range_cards_stale"
                         if any(item.get("widget") for item in result["attempts"])
                         else "range_not_switched")
-    result["selected"] = _as_span_list(read_inventory(page).get("range_selected"))
-    return result
+    if deadline is None:
+        result["selected"] = _as_span_list(read_inventory(page).get("range_selected"))
+    return result, None
 
 
 def _reload_season_page(page: Page, season_url: str | None) -> None:
@@ -506,7 +580,10 @@ def _reload_season_page(page: Page, season_url: str | None) -> None:
 
 def _reload_and_reselect(page: Page, span: tuple[int, int], first: dict[str, Any],
                          reload: Any,
-                         target: tuple[int, int] | None = None) -> dict[str, Any]:
+                         target: tuple[int, int] | None = None,
+                         check: Callable[[], None] | None = None,
+                         route: str | None = None,
+                         ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """切段没生效时重载季页再试一轮（SPA 分页状态只在重载后才复位）。
 
     有界：重载由调用方给（dcl + 3s 固定等待），注水最多 ``RELOAD_INVENTORY_POLLS``
@@ -516,27 +593,32 @@ def _reload_and_reselect(page: Page, span: tuple[int, int], first: dict[str, Any
         "reloaded": True,
         "first": {"reason": first.get("reason"), "attempts": first.get("attempts")},
     }
+    if check is not None:
+        check()
     try:
         reload()
     except PlaywrightError as exc:
         note["error"] = exc.__class__.__name__
-        return {"clicked": False, "reason": "range_reload_failed", **note}
+        return {"clicked": False, "reason": "range_reload_failed", **note}, None
     inventory, hydration = wait_for_inventory_entries(
-        page, read_inventory(page), polls=RELOAD_INVENTORY_POLLS)
+        page, read_inventory(page), polls=RELOAD_INVENTORY_POLLS, check=check)
     note["hydration"] = hydration
-    second = select_episode_range(page, inventory, span, attempts=1, target=target)
+    second, snapshot = _select_episode_range(page, inventory, span, attempts=1, target=target,
+                                              check=check, route=route)
     note["second"] = {"reason": second.get("reason"),
                      "attempts": second.get("attempts")}
     if second.get("clicked"):
-        return {**second, **note, "clicked": True}
+        return {**second, **note, "clicked": True}, snapshot
     return {"clicked": False,
-            "reason": second.get("reason") or "range_not_switched", **note}
+            "reason": second.get("reason") or "range_not_switched", **note}, None
 
 
 def ensure_episode_listed(page: Page, season: int, episode: int, *,
                           inventory: dict[str, Any] | None = None,
                           reload: Any = None,
                           polls: int = RANGE_POLLS,
+                          route: str | None = None,
+                          check: Callable[[], None] | None = None,
                           ) -> tuple[dict[str, Any], dict[str, Any]]:
     """确保 ``(season, episode)`` 的集入口出现在清单里（必要时先切到它的区间段）。
 
@@ -549,24 +631,31 @@ def ensure_episode_listed(page: Page, season: int, episode: int, *,
 
     ``polls`` 是切段成功后等目标集入口的轮询拍数。片尾切集传 ``RANGE_TARGET_POLLS``
     （30s）；其余路径沿用 ``RANGE_POLLS``（15s），免得监控拍内的只读确认长时间占线程。
+    ``route`` 仅用于片尾备集，由调用方在读清单前固定：同拍读到入口就交给调用方
+    冻结；未读到入口且控件和卡片一起退回时，只在该详情页、原轮询预算内重选一次。
     """
     target = (season, episode)
     inv = inventory if inventory is not None else read_inventory(page)
+    if route is not None and _range_guard(page, route, None, check, inv):
+        raise CommandError("inventory_unreadable", "The season page changed while reading episodes.",
+                           {"reason": "page_changed"})
     if target in inv["entries"]:
         return inv, {"switched": False, "range": _as_span_list(inv.get("range_selected"))}
     span = range_covering(inv["ranges"], episode)
     if span is None:
         return inv, {"switched": False, "reason": "not_in_any_range"}
-    if inv.get("range_selected") == span and (
-            entries_in_span(inv, span) or target in inv["entries"]):
+    if inv.get("range_selected") == span and entries_in_span(inv, span):
         click: dict[str, Any] = {"clicked": True, "reused": True}
+        snapshot = inv
     else:
-        click = select_episode_range(page, inv, span, target=target)
+        click, snapshot = _select_episode_range(page, inv, span, target=target, check=check,
+                                                route=route)
         # 只有「控件换了但卡片没跟着换」才值得重载：控件从来没动过说明点击/浮层
         # 本身有问题，重载只会多花 3 秒（实测签名见 _wait_range_applied 注释）。
         if not click.get("clicked") and reload is not None \
                 and click.get("reason") == "range_cards_stale":
-            click = _reload_and_reselect(page, span, click, reload, target=target)
+            click, snapshot = _reload_and_reselect(page, span, click, reload, target=target,
+                                                   check=check, route=route)
         if not click.get("clicked"):
             note = {"switched": False, "range": list(span),
                     "click": click.get("reason"),
@@ -579,28 +668,70 @@ def ensure_episode_listed(page: Page, season: int, episode: int, *,
                                   ("reloaded", "first", "hydration", "second", "error")
                                   if click.get(key) is not None}
             return inv, note
-    if click.get("reloaded"):
+    note = {"switched": True, "range": list(span),
+            "click": click.get("reason") or click.get("option_label"),
+            "attempts": click.get("attempts")}
+    if route is not None and snapshot is not None:
+        note["applied_snapshot"] = _range_reading(snapshot, target=target)
+        reason = _range_guard(page, route, None, check, snapshot)
+        if reason:
+            note["reason"] = reason
+        else:
+            inv = snapshot
+    elif click.get("reloaded"):
         inv = read_inventory(page)
-    # ``poll`` 0 是循环起点用的清单（点击成功且没有重载时它仍是点击前的读数）；
-    # 之后只在「选中段或卡片区间变了」时追加一条：切段被重渲染冲回默认段是这里
-    # 唯一能看出来的证据，正常注水不会产生多余条目。
-    samples = [{"poll": 0, **_range_reading(inv)}]
+
+    audit_target = target if route is not None else None
+    samples = [{"poll": 0, **_range_reading(inv, target=audit_target)}]
     waited = 0
-    for _ in range(polls):
-        if target in inv["entries"]:
+    deadline = time.monotonic() + polls * RANGE_POLL_MS / 1000 if route is not None else None
+    while target not in inv["entries"] and waited < polls and not note.get("reason"):
+        reason = _range_guard(page, route, deadline, check)
+        if reason:
+            note["reason"] = reason
             break
-        page.wait_for_timeout(RANGE_POLL_MS)
-        inv = read_inventory(page)
+        wait_ms = _range_budget_ms(deadline, RANGE_POLL_MS)
+        if not wait_ms:
+            break
+        page.wait_for_timeout(wait_ms)
+        reason = _range_guard(page, route, deadline, check)
+        if reason:
+            note["reason"] = reason
+            break
+        observed = read_inventory(page)
+        reason = _range_guard(page, route, deadline, check, observed)
+        if reason:
+            note["reason"] = reason
+            break
+        inv = observed
         waited += 1
-        reading = _range_reading(inv)
+        reading = _range_reading(inv, target=audit_target)
+        if route is not None and waited == 1:
+            note["first_reread"] = reading
         if reading["selected"] != samples[-1]["selected"] \
                 or reading["span"] != samples[-1]["span"]:
             samples.append({"poll": waited, **reading})
-    note = {"switched": True, "range": list(span),
-            "listed": target in inv["entries"],
-            "click": click.get("reason") or click.get("option_label"),
-            "attempts": click.get("attempts"),
-            "polls": waited, "samples": samples[-10:]}
+        selected = inv.get("range_selected")
+        if (route is not None and target not in inv["entries"] and selected in inv["ranges"]
+                and selected != span and entries_in_span(inv, selected)):
+            if "reselect" in note or waited >= polls:
+                break
+            retry, retry_snapshot = _select_episode_range(
+                page, inv, span, attempts=1, target=target, deadline=deadline, check=check,
+                route=route)
+            note["reselect"] = {"after_poll": waited, "clicked": retry["clicked"],
+                                "reason": retry.get("reason"), "attempts": retry["attempts"]}
+            if retry_snapshot is None:
+                break
+            reason = _range_guard(page, route, deadline, check, retry_snapshot)
+            if reason:
+                note["reason"] = reason
+                break
+            inv = retry_snapshot
+            reading = _range_reading(inv, target=target)
+            note["reselect"]["applied_snapshot"] = reading
+            samples.append({"poll": waited, "after_reselect": True, **reading})
+    note.update(listed=target in inv["entries"], polls=waited, samples=samples[-10:])
     if click.get("reloaded"):
         note["reload"] = {key: click.get(key) for key in
                            ("reloaded", "first", "hydration", "second", "error")
@@ -992,6 +1123,7 @@ def prepare_next_target(
         controls.pause(page, best_effort=True)
     controls.close_player(page)
     _check_cancelled(controls)
+    route = safe_url(season_url or page.url)
     try:
         # 页面已经在季页时不再 goto 重载：播放器只是覆盖层，清单就在底下，
         # 注水轮询会等它就绪；重载正是宿主看到的「回详情页又刷一次」的来源。
@@ -1021,6 +1153,9 @@ def prepare_next_target(
             "Could not read the episode inventory on the detail page.",
             {"error": exc.__class__.__name__},
         ) from None
+    if route is None or _range_guard(page, route, None, None, inventory):
+        raise CommandError("inventory_unreadable", "The season page changed while reading episodes.",
+                           {"reason": "page_changed"})
     current = identify_episode(inventory, current_entry_url, detail_url, target_url,
                               started_label=started_label, hero_fallback=False)
     if current is None:
@@ -1041,7 +1176,7 @@ def prepare_next_target(
     inventory, range_note = ensure_episode_listed(
         page, current[0], current[1] + 1, inventory=inventory,
         reload=(lambda: _reload_season_page(page, season_url)) if season_url else None,
-        polls=RANGE_TARGET_POLLS)
+        polls=RANGE_TARGET_POLLS, route=route, check=lambda: _check_cancelled(controls))
     _check_cancelled(controls)
     nxt = compute_next(current, inventory["entries"], inventory["seasons"],
                        ranges=inventory["ranges"])
