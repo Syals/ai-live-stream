@@ -19,6 +19,7 @@ import argparse
 import contextlib
 import copy
 import json
+import math
 import queue
 import re
 import sys
@@ -49,6 +50,7 @@ from playback_audit import (
     summarize_archives,
     summarize_params,
 )
+from page_forensics import RecentRequests, read_forensics
 from playback_errors import CommandError, OperationCancelled
 from playback_record import PlaybackRecord
 from playback_recovery import (
@@ -170,6 +172,18 @@ STALL_SAMPLE_LIMIT = 3
 # 门槛是**墙钟秒**，不是采样拍数（采样间隔可调 2-60 秒）。
 PAUSE_NOTICE_SECONDS = 60.0
 PAUSE_TOO_LONG_SECONDS = 300.0
+# 元素侧片尾候选（2026-12-03，``Downloads/disney`` 实机）：Disney+ 播完停在 postplay 时
+# 站点进度条**整条不在 DOM**（逐拍 no-reveal 读不到），播放页 uuid 也不变，于是
+# 「站点位置到 max」与「站点自己换集」两条片尾出口同时失效——整集播完被当成普通暂停，
+# 300 秒后升级 ``paused_too_long``。元素读数在这一刻是可信的（实测 ``ended=true``、
+# ``t=duration=3923.79``，此后 300 秒不动），但 F-022 已证明元素 ``ended``/``duration``
+# 在 MSE 分段末尾也会成立（实测 21-68 秒、之后照常播下去），所以门槛必须是
+# 「暂停 + ended + 位置到元素时长 + 元素时长与起播站点时长同量级 + 连续两拍」。
+# 比例带 0.8-1.25：实测元素 3923.79 / 站点 3904 = 1.005；分段形态 44/2287 = 0.019
+# 会被直接拒掉。站点基线缺失时退回「元素时长至少像一整集」的 300 秒下限。
+ELEMENT_END_MIN_SAMPLES = 2
+ELEMENT_END_DURATION_RATIO = (0.8, 1.25)
+ELEMENT_END_MIN_SECONDS = 300.0
 # 换集/换内容的阈值常量（片尾窗口/片头窗口/时长漂移/比值帽/回退门槛）已迁至
 # ``playback_transitions``（本文件顶部 re-export）；monitor_tick 的分类判定不再
 # 散装比对这些门槛，全部交给推导层。
@@ -503,6 +517,8 @@ class PlaybackWorker:
     # 候选额度已用尽：本集内不再探确认（否则会「试 3 拍→升级 1 拍」反复循环，
     # 把真正的播放器丢失拖成几倍时长才报）。重开监控或正片恢复后清除。
     end_candidate_exhausted: bool = False
+    # 元素侧片尾候选已连续成立的拍数（见 ``_element_end_tick``）；类属性原因同上。
+    element_end_samples: int = 0
     # 连续单集：片尾切集的状态机（agent/episode_continuity.py），
     # 与清单读取用的季页地址
     episodes: Any = None
@@ -686,6 +702,7 @@ class PlaybackWorker:
         # 预期下一集。纯内部状态，没有对外事件；转换记录进调试日志（force=True）。
         self.end_candidate: dict[str, Any] | None = None
         self.end_candidate_exhausted = False
+        self.element_end_samples = 0
         self.last_observed_status: str | None = None
         # 拉取通道的事件镜像（GET /v1/sessions/{id} 的 data.last_event）
         self.last_event: dict[str, Any] | None = None
@@ -696,6 +713,8 @@ class PlaybackWorker:
         self.season_url: str | None = None
         self.content_id: str | None = None
         self.network_failures: list[dict[str, Any]] = []
+        # 片尾取证用的请求摘要（见 page_forensics）：只在本拍监控中记录，按时间窗取用
+        self.recent_requests = RecentRequests()
         self._network_observer_page: Page | None = None
         self._aws_media_identity: AwsMediaIdentity | None = None
         self.recovery_store = RecoveryStore()
@@ -1325,6 +1344,7 @@ class PlaybackWorker:
         self._aws_media_identity = None
         self.end_candidate = None
         self.end_candidate_exhausted = False
+        self.element_end_samples = 0
         self.last_observed_status = None
         self.recovery_history = []
         # 清掉旧会话镜像：_browser_data 早于 browser_opened 调用，否则新会话会先带上它
@@ -2200,6 +2220,7 @@ class PlaybackWorker:
         self.record.paused_since = None
         self.end_candidate = None
         self.end_candidate_exhausted = False
+        self.element_end_samples = 0
         self.last_duration = content_duration
         # 内容身份基线：站点自己切集时它会变（无缝连播），片尾判据靠它（见 monitor_tick）
         self.content_id = provider.content_identity(started) if provider.content_identity else None
@@ -2639,6 +2660,26 @@ class PlaybackWorker:
         self._network_observer_page = page
         page.on("response", lambda response: self._observe_response(response, page=page))
         page.on("requestfailed", self._observe_request_failed)
+        page.on("request", self._observe_request)
+
+    def _observe_request(self, request: Any) -> None:
+        """记录发起过的请求摘要（方法/主机/路径）供片尾取证。
+
+        片尾那几秒“站点有没有去要下一集”是区分「连播被拦」与「连播没启动」的唯一
+        网络侧证据，而成功请求本来是不落盘的（``_observe_response`` 只收 200/206
+        的媒体响应）。这里只求存下摘要：路径超长段已抹成 ``*``，不带 query。
+        """
+        if not self.monitoring:
+            return
+        ring = getattr(self, "recent_requests", None)
+        if ring is None:
+            return
+        try:
+            method, url, resource_type = request.method, request.url, request.resource_type
+        except PlaywrightError:  # 目标已关闭时读属性会抛，取证不得影响采样
+            return
+        ring.record(at=time.monotonic(), method=method, url=url,
+                    resource_type=resource_type)
 
     def _append_network_failure(self, *, source: str, url: str, resource_type: str,
                                 status: int | None = None, failure: str | None = None) -> None:
@@ -3262,6 +3303,8 @@ class PlaybackWorker:
             self._escalate("page_navigated", {"url": page.url, "target_url": self.target_url})
             return True
         if verdict == VERDICT_NAVIGATING:
+            # 读取失败/导航中：证据链断了，元素侧片尾候选不连续，计数归零
+            self.element_end_samples = 0
             self.record = derivation.record
             self._emit_observation("playback_heartbeat", None, "page_navigating")
             return False
@@ -3285,6 +3328,8 @@ class PlaybackWorker:
             self._manual_intervention("content_not_feature", **evidence)
             return True
         if verdict in (VERDICT_PLAYER_MISSING, VERDICT_PLAYER_INVISIBLE):
+            # 候选只能由「连续暂停拍」累积：正片消失/收起是另一条路径，计数归零
+            self.element_end_samples = 0
             reason = ("feature_player_missing" if verdict == VERDICT_PLAYER_MISSING
                       else "feature_player_invisible")
             if self._end_candidate_tick(snapshot, reason=reason):
@@ -3299,6 +3344,10 @@ class PlaybackWorker:
             return False
         if verdict == VERDICT_SAME_PAUSED:
             self.record = derivation.record
+            # 站点进度条读不到时，元素自证的「播完并停住」在这里兜底（见 _element_end_tick）；
+            # 确认即是片尾，直接收口，不再按暂停上报
+            if self._element_end_tick(snapshot, obs):
+                return True
             self._emit_observation("playback_heartbeat", snapshot, "paused")
             if self.last_observed_status != "paused":
                 self.event("playback_paused", snapshot=snapshot)
@@ -3309,6 +3358,8 @@ class PlaybackWorker:
         if verdict in (VERDICT_SAME_PLAYING, VERDICT_SEEK_BACK, VERDICT_STALLED_WINDOW):
             self.record = derivation.record
             self.paused_notice_minute = 0
+            # 位置在推进（或在停滞窗口内）：元素侧片尾候选不成立，计数归零
+            self.element_end_samples = 0
             if verdict == VERDICT_STALLED_WINDOW:
                 self.last_observed_status = "stalled"
                 self._emit_observation("playback_heartbeat", snapshot, "not_advancing")
@@ -3348,6 +3399,94 @@ class PlaybackWorker:
                    position_seconds=self.provider.time_of(snapshot),
                    paused=None if feature is None else feature.get("paused"))
         return False
+
+    def _element_end_tick(self, snapshot: dict[str, Any] | None,
+                          obs: TickObservation) -> bool:
+        """元素侧片尾候选：站点进度条读不到时，用元素自证「正片已播完并停住」。
+
+        为什么需要这一层（2026-12-03，``Downloads/disney``，session
+        ``disneyplus-9aafba4b``，La corona perfecta S1E9）：Disney+ 播完停在 postplay
+        （播放器塌成 480x270 + ``VER EL SIGUIENTE``）时，站点进度条整条不在 DOM
+        （836/836 拍 ``found=false``），播放页 uuid 也不变。于是推导层的两条片尾判据
+        同时失效：站点位置读数不可用（``duration`` 被投影层置 None），身份轴又没变化
+        ——整集播完被归为 ``same_paused``，60/120/180/240 秒提醒后 300 秒升级
+        ``paused_too_long``，``playback_ended`` / ``next_episode_ready`` 一条都发不出去。
+
+        元素读数在那一刻是可信的（``ended=true``、``t=duration=3923.79``，此后 300 秒
+        不变），但**不能退回「元素 ended 就片尾」**：F-022（2026-11-22）实测元素
+        ``duration`` 在 MSE 分段阶段是 21-68 秒、``ended`` 在分段末尾也会 true，随后照常
+        播下去。所以四道门缺一不可：
+
+        1. 只在站点读数不可用的拍（``obs.duration is None``）参与；站点读数可用时
+           由推导层按 ``position >= duration-1`` 判，本层不动。
+        2. 元素必须 ``paused`` **且** ``ended``，位置到元素时长（``t >= duration-1``）、
+           正片没被收起（``size != 0x0``）。分段末尾的 ``ended`` 发生在播放态。
+        3. 元素时长必须与起播时站点 ``aria-valuemax`` 同量级（0.8-1.25）：实测
+           3923.79/3904=1.005，而分段形态 44/2287=0.019 一律拒掉；没有站点基线时
+           要求元素时长至少 300 秒（分段远小于此）。
+        4. 连续 ``ELEMENT_END_MIN_SAMPLES`` 拍成立（采样间隔 5 秒时 ≈ 10 秒），
+           期间任一拍恢复播放/可读站点读数/正片消失都清零重来。
+
+        确认后走既有收口：``playback_ended`` + 切集（与站点自己换集、站点位置到 max
+        两种形态共用同一个 ``_finish_episode``）。拒绝/未成立的证据写可关的调试日志，
+        成立写 ``force=True``，开不开 ``/v1/debug`` 都能对账。
+        """
+        provider = self.provider
+        if provider.landing_position is None:
+            self.element_end_samples = 0
+            return False
+        feature = provider.feature_state(snapshot)
+        # 站点读数可用的拍归推导层；正片 DOM 不在归 player_missing 分支
+        if obs.duration is not None or feature is None:
+            self.element_end_samples = 0
+            return False
+        duration = feature.get("duration")
+        # 两只钟必须同源：这里成对比较的是**元素自己的** t 与 duration。
+        # 不能用 ``provider.time_of``（Disney+ 优先取 ``contentT``，那是站点另一只钟——
+        # F-022 实测同一刻元素 20s / contentT 51s / 站点 145s）也不走
+        # ``duration_of`` 的 ``contentDuration`` 回退。
+        position = feature.get("t")
+        duration_ok = (isinstance(duration, (int, float)) and not isinstance(duration, bool)
+                       and math.isfinite(duration) and duration > 0)
+        position_ok = (isinstance(position, (int, float)) and not isinstance(position, bool)
+                       and math.isfinite(position))
+        stopped = bool(feature.get("paused") is True and feature.get("ended") is True)
+        visible = feature.get("size") not in (None, "0x0")
+        at_tail = bool(duration_ok and position_ok and position >= duration - 1)
+        if not (stopped and visible and at_tail):
+            self.element_end_samples = 0
+            return False
+        baseline = self.last_duration
+        baseline_ok = (isinstance(baseline, (int, float))
+                       and not isinstance(baseline, bool)
+                       and math.isfinite(baseline) and baseline > 0)
+        if baseline_ok:
+            ratio: float | None = round(float(duration) / float(baseline), 3)
+            low, high = ELEMENT_END_DURATION_RATIO
+            plausible = low <= ratio <= high
+        else:
+            ratio = None
+            plausible = float(duration) >= ELEMENT_END_MIN_SECONDS
+        evidence: dict[str, Any] = {
+            "position": round(float(position), 2),
+            "element_duration": round(float(duration), 2),
+            "baseline_duration": round(float(baseline), 2) if baseline_ok else None,
+            "ratio": ratio,
+            "size": feature.get("size"),
+        }
+        if not plausible:
+            self.element_end_samples = 0
+            self.debug("element_end_rejected", session_id=self.session_id, **evidence)
+            return False
+        self.element_end_samples = int(getattr(self, "element_end_samples", 0) or 0) + 1
+        evidence["samples"] = self.element_end_samples
+        if self.element_end_samples < ELEMENT_END_MIN_SAMPLES:
+            self.debug("element_end_probe", session_id=self.session_id, **evidence)
+            return False
+        self.debug("element_end_confirmed", force=True, session_id=self.session_id,
+                   **evidence)
+        self._finish_episode(snapshot)
+        return True
 
     def _content_error_blocks_playback(self, snapshot: dict[str, Any] | None,
                                        feature: dict[str, Any] | None) -> bool:
@@ -3737,6 +3876,7 @@ class PlaybackWorker:
         self.record.paused_since = None
         self.paused_head_samples = 0
         self.paused_notice_minute = 0
+        self.element_end_samples = 0
         self.last_advance_at = time.monotonic()
         self.stall_samples = 0
         self.last_observed_status = "playing"
@@ -4114,6 +4254,9 @@ class PlaybackWorker:
 
         ``advance=False`` 用于剧末，或 AWS 未确认的片尾恢复（先通知宿主停录）。
         """
+        # 正对照：无论从哪条路到达片尾（候选确认/位置到时长/站点换集），都在
+        # 导航前留一句同一格式的现场，才能和“站点没连播”的那几拍直接对比
+        self._episode_end_forensics("finish", snapshot, advance=advance)
         self.monitoring = False
         self.next_sample_at = None
         self.state = WorkerState.ENDED
@@ -4121,6 +4264,7 @@ class PlaybackWorker:
         # 片尾收口：下一集会暂停在起点等待宿主 stop/start，控件浮层恢复可见便于人工核对
         self._set_overlay_hidden(self.page, False)
         self.end_candidate = None
+        self.element_end_samples = 0
         if self._handles_episode_flow():
             self._episode_state().note_episode_ended()
         self._emit_observation("playback_ended", snapshot, "ended")
@@ -4514,6 +4658,37 @@ class PlaybackWorker:
             return None
         return self.provider.duration_of(feature)
 
+    def _episode_end_forensics(self, phase: str, snapshot: dict[str, Any] | None,
+                               **extra: Any) -> None:
+        """片尾取证（只读、强制落盘）：回答「站点这次为什么没有连播」。
+
+        实测背景（2026-12，``C:/Users/admin/Downloads/aws``）：站点偶尔不把 hero
+        主按钮翻到下一集，连播因此没发生，而当时的日志只能证明 hero 没翻。这里补三
+        类当时缺失的事实：页面可见性/焦点、hero 文案（每次候选探一句，形成时间序列）、
+        以及塌缩前后发起过的请求摘要。
+
+        ``force=True``：开关关着也要落盘，否则下一次事故还是只能靠人工重跑。
+        没有调试日志路径的稀疏构造（离线测试）直接跳过，不为取证改变任何判定。
+        """
+        if not getattr(self, "debug_log_path", None):
+            return
+        page = getattr(self, "page", None)
+        page_state: dict[str, Any] = {"ok": False, "error": "no_page"}
+        if page is not None:
+            try:
+                closed = bool(page.is_closed())
+            except Exception:  # noqa: BLE001 - 稀疏构造的假 page 没有这个方法
+                closed = False
+            if not closed:
+                page_state = read_forensics(page)
+        ring = getattr(self, "recent_requests", None)
+        requests = ring.snapshot(time.monotonic()) if ring is not None else []
+        self.debug(
+            "episode_end_forensics", force=True, phase=phase, page=page_state,
+            requests=requests, request_count=len(requests),
+            player=self.provider.feature_state(snapshot),
+            **extra)
+
     def _end_candidate_tick(self, snapshot: dict[str, Any] | None, *, reason: str) -> bool:
         """片尾候选：正片消失/不可见时，先确认是否已进入预期下一集。
 
@@ -4572,6 +4747,16 @@ class PlaybackWorker:
         except PlaywrightError as exc:
             verdict = {"confirmed": False, "reason": "inventory_unreadable",
                        "error": exc.__class__.__name__}
+        # 每次候选探都留一句现场：hero 文案 + 可见性/焦点 + 最近请求，
+        # 让“站点到底翻了没有、翻了多久”变成可读序列（成功/失败采用同一格式）
+        self._episode_end_forensics(
+            "candidate", snapshot,
+            attempts=candidate["attempts"],
+            confirm_reason=verdict.get("reason"),
+            expected=verdict.get("expected"),
+            current=verdict.get("current"),
+            last_position=candidate.get("last_position"),
+            last_duration=candidate.get("last_duration"))
         if verdict.get("confirmed"):
             self._end_candidate_finish(
                 "ending_candidate_confirmed",
@@ -4943,6 +5128,7 @@ class PlaybackWorker:
         self.record = PlaybackRecord()
         self.end_candidate = None
         self.end_candidate_exhausted = False
+        self.element_end_samples = 0
         self.last_observed_status = None
         self.last_content_notice = None
         self.last_healthy_aws_message = None
