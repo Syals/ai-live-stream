@@ -1720,7 +1720,23 @@ class PlaybackWorker:
                         # 非单调站点：内容时间门控刷新（实测空档 3s/4s/12s）且会小幅倒退，
                         # 所以按「比见过的最好位置多走 progress_min_seconds」判推进；
                         # 首次采样只建立基线（否则会把基线本身当成推进）。
+                        #
+                        # 大幅回退必须重锚（与 monitor derive 的 POSITION_REWIND 同源）：
+                        # Disney+ 无缝切集时 URL 已换、元素 ``currentTime`` 仍短暂停在上一集
+                        # 末尾（实测 1665 / 2021），随后 MSE 换源归零。若不重锚，新一集
+                        # 只会在 0–90s 推进、永远到不了 best+2，60s 后误报
+                        # ``playback_did_not_advance`` → ``manual_intervention_required``
+                        # （Downloads/disney 2026-12-04 E8→E9 / E9→E10）。
                         if best_position is None:
+                            best_position = position
+                        elif position < best_position - POSITION_REWIND_SECONDS:
+                            self.debug(
+                                "startup_position_reanchor",
+                                attempt=attempt + 1,
+                                previous_best=best_position,
+                                position=position,
+                                rewind_seconds=POSITION_REWIND_SECONDS,
+                            )
                             best_position = position
                         elif position >= best_position + provider.progress_min_seconds:
                             return state
