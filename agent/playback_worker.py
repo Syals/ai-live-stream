@@ -4785,6 +4785,17 @@ class PlaybackWorker:
                 self._begin_aws_episode_recovery(confirmed=True)
             self._finish_episode(snapshot)
             return True
+        if self._end_candidate_settles_episode(verdict):
+            self._end_candidate_finish(
+                "ending_candidate_no_next_episode",
+                {"attempts": candidate["attempts"],
+                 "confirm_reason": verdict.get("reason"),
+                 "recorded": verdict.get("recorded"),
+                 "hydration": verdict.get("hydration")})
+            if reason == "stale_content_error_at_end":
+                self._begin_aws_episode_recovery(confirmed=True)
+            self._finish_episode(snapshot)
+            return True
         if candidate["attempts"] >= END_CANDIDATE_MAX_ATTEMPTS:
             self.end_candidate_exhausted = True
             self._end_candidate_finish(
@@ -4800,6 +4811,35 @@ class PlaybackWorker:
                    attempts=candidate["attempts"],
                    confirm_reason=verdict.get("reason"))
         return True
+
+    def _end_candidate_settles_episode(self, verdict: dict[str, Any]) -> bool:
+        """候选确认不到、但本集确实已播完（本季没有下一集）时收口成片尾。
+
+        实测 2026-12-04（F-039，``Downloads/aws``，DOM S2E8）：站点播完最后一集后
+        收起播放器，本季清单只有 8 集、没有 E+1，``confirm_swap`` 只能报
+        ``next_not_listed``。旧逻辑把这种「本站没有下一集」当成「没连播」，候选额度
+        用尽后 2 秒（媒体身份跟踪把采样压到 1 秒）就升级 ``playback_stalled``，宿主再
+        按中断把整集重录一遍（F-035 同签名）。
+
+        判据只用候选自己记下的最后一条健康拍 + 这次确认结论：
+
+        - ``reason == next_not_listed``：清单已注水且 ``compute_next`` 说本季没有 E+1
+          （区间覆盖 E+1 却没读到的情况是 ``inventory_incomplete``，不在这里）；
+        - 最后健康位置在 ``EPISODE_END_WINDOW_SECONDS`` 片尾窗口内。
+
+        媒体错误不用再查：``monitor_tick`` 在分派到候选之前就以 ``media_error`` 升级。
+        收口后照常走 ``_finish_episode``：跨季由 ``advance_episode`` 导航下一季，
+        没有下一集则由它报 ``no_next_episode``（单发 ``next_episode_missing``）。
+        """
+        if verdict.get("reason") != "next_not_listed":
+            return False
+        candidate = self.end_candidate or {}
+        position = candidate.get("last_position")
+        duration = candidate.get("last_duration")
+        for value in (position, duration):
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return False
+        return duration > 0 and position >= duration - EPISODE_END_WINDOW_SECONDS
 
     def _end_candidate_finish(self, event: str, evidence: dict[str, Any]) -> None:
         """候选状态收口：先写一条强制日志，再清状态（保证日志与后续事件可对账）。"""
