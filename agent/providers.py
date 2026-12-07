@@ -452,6 +452,9 @@ class Provider:
     # false（默认）= 只从 ``monitor/start`` 的 `from_start` 起抑制，人工选片时控件仍可见
     # （录音窗口已被 from_start / settle / monitor_started / resume 四个点位覆盖）。
     suppress_overlay_from_open: bool = False
+    # 监控期间重放浮层样式的间隔（秒）。None = 只在上面那些开/关点注入一次。
+    # Disney+ 标题栏随控件从 DOM 卸下，shadow root 一起换掉，一次注入盖不住下次唤出。
+    overlay_refresh_seconds: float | None = None
     # 播放器层全屏（仅 netflix）：F11 只把浏览器 UI 藏起来（``document.fullscreenElement``
     # 仍为 null），站点自己的全屏按钮才会把播放器切成 DOM 全屏。它需要**真实鼠标输入**
     # ——``requestFullscreen`` 要 transient user activation，CDP 派发的点击被站点拒
@@ -739,6 +742,12 @@ NETFLIX_OVERLAY_HIDE_CSS = (
 # 10 个），进度条填充由 root 29 内部的规则绘制，`*` 选择器改不到 → 涂白挡不住条子。
 # 实测否决项：`.controls-container` / `main-app-controls-overlay` 整层 opacity:0 会让
 # `read_vod` 退回 source=url、season/episode=null（next_episode_ready 的 T/E 静默丢失）。
+# 标题栏还有一个时机问题：控件收回时 ``title-bug`` 整条离开 DOM（见 disneyplus_vod），
+# 样式节点跟着那个 shadow root 一起没了；``.controls-footer`` 留在 DOM 里，所以进度条
+# 一次注入就一直看不见，标题栏下次被唤出又是裸的。监控采样 5s 一次，控件可见窗口大约
+# 3s，只在 tick 里补写会整段错过。``DISNEYPLUS_OVERLAY_REFRESH_SECONDS`` 在监控循环里
+# 重放同一段 CSS（仍是涂白 / opacity，没有行为脚本）。
+DISNEYPLUS_OVERLAY_REFRESH_SECONDS = 0.5
 DISNEYPLUS_OVERLAY_STYLE_ID = "pv-controls-transparent-disneyplus"
 DISNEYPLUS_OVERLAY_RULES: tuple[tuple[str, str], ...] = (
     # (选择器, 机制)；机制 = "opacity" | "paint"
@@ -2328,7 +2337,9 @@ PROVIDERS: dict[str, Provider] = {
         # 控件浮层视觉抑制（实机取证 2026-11-26/27）：必须按 shadow root 分开注入，
         # 控件条用 opacity:0、标题栏用涂白（保住 title-bug 坐标判据）。
         # 见 ``_disneyplus_set_overlay_hidden`` 与 docs/DISNEYPLUS_OVERLAY_SUPPRESSION.md。
+        # 标题栏随控件卸载，监控期间按 DISNEYPLUS_OVERLAY_REFRESH_SECONDS 重放。
         set_overlay_hidden=_disneyplus_set_overlay_hidden,
+        overlay_refresh_seconds=DISNEYPLUS_OVERLAY_REFRESH_SECONDS,
     ),
 }
 

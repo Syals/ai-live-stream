@@ -700,6 +700,8 @@ class PlaybackWorker:
         self.monitoring = False
         self.sample_interval_seconds = DEFAULT_SAMPLE_INTERVAL_SECONDS
         self.next_sample_at: float | None = None
+        # Disney+ 标题栏样式要在监控期间反复补写；None = 下一轮空闲立即补一次。
+        self._next_overlay_refresh_at: float | None = None
         self.target_url: str | None = None
         # 单集记录状态（content_id/位置/时长/门控/时钟/计数）：状态机重构第二步起
         # 收编为 PlaybackRecord，monitor_tick 每拍交给推导层 derive 出新副本。
@@ -2266,6 +2268,9 @@ class PlaybackWorker:
                 # A page handoff cannot inherit the stream of the verified page.
                 self._aws_media_identity = None
         self.monitoring = True
+        # 标题栏这会儿多半已随控件卸下。进监控后的第一轮空闲就重放样式，
+        # 不要等满 overlay_refresh_seconds。
+        self._next_overlay_refresh_at = None
         if saved_target is not None:
             self.recovery_store.mark_recovery_succeeded(
                 provider=provider.id, viewing_profile=self._viewing_profile(context)
@@ -2562,7 +2567,8 @@ class PlaybackWorker:
         return {"ok": ok, "mechanism": "native_key", "quiet_reason": quiet.get("reason"),
                 "quiet": quiet}
 
-    def _set_overlay_hidden(self, page: Page | None, hidden: bool) -> dict[str, Any] | None:
+    def _set_overlay_hidden(self, page: Page | None, hidden: bool, *,
+                            log_failure: bool = True) -> dict[str, Any] | None:
         """控件浮层视觉抑制（仅 provider 提供该能力时生效，其他站零动作）。
 
         失败只打日志：抑制是视觉增强不是判据，探针与原生输入在注入期间均不受影响
@@ -2570,6 +2576,8 @@ class PlaybackWorker:
         ``providers._disneyplus_set_overlay_hidden`` 的常量注释）。
         ``ok=False`` 不代表画面坏了：它表示「这次抑制没证明生效」（典型原因：站点改版
         导致选择器不命中），此时录制会退回“有条子”。
+        ``log_failure=False`` 留给监控期补写：标题栏此刻不在 DOM 上是常态，
+        每半秒打一行失败会把日志刷满；真正的异常（evaluate 抛错）仍然记。
         """
         set_hidden = getattr(self.provider, "set_overlay_hidden", None)
         if set_hidden is None or page is None or page.is_closed():
@@ -2579,9 +2587,34 @@ class PlaybackWorker:
         except Exception as exc:  # noqa: BLE001 - 中断/收口路径上不得因视觉增强再抛错
             self.log(f"overlay suppression toggle raised: {exc.__class__.__name__}")
             return {"ok": False, "hidden": hidden, "reason": exc.__class__.__name__}
-        if not result.get("ok"):
+        if not result.get("ok") and log_failure:
             self.log(f"overlay suppression toggle failed: {result.get('reason')}")
         return result
+
+    def _seconds_until_overlay_refresh(self, now: float) -> float | None:
+        """距离下一次浮层补写的秒数。不该补写时返回 None（不缩短主循环等待）。"""
+        provider = getattr(self, "provider", None)
+        seconds = getattr(provider, "overlay_refresh_seconds", None)
+        if (not self.monitoring or not seconds or self.page is None
+                or getattr(provider, "set_overlay_hidden", None) is None):
+            return None
+        due = getattr(self, "_next_overlay_refresh_at", None)
+        if due is None:
+            return 0.0
+        return max(0.0, due - now)
+
+    def _refresh_overlay_if_due(self, now: float) -> None:
+        """监控期间把同一段浮层 CSS 再写进当前的 shadow root。
+
+        Disney+ 标题栏（``title-bug.container``）随控件从 DOM 卸下，涂白写在当时的
+        shadow root 上，root 一换样式就没了。进度条的 ``.controls-footer`` 一直留在
+        DOM 里，所以一次注入就够。采样间隔 5 秒，长于控件大约 3 秒的可见窗口，
+        只在 tick 里补写会整段错过标题栏。这里按 ``overlay_refresh_seconds`` 重放。
+        """
+        if self._seconds_until_overlay_refresh(now) != 0.0:
+            return
+        self._next_overlay_refresh_at = now + float(self.provider.overlay_refresh_seconds)
+        self._set_overlay_hidden(self.page, True, log_failure=False)
 
     def _ensure_fullscreen(self, page: Page) -> dict[str, Any]:
         """确保浏览器级全屏并把结果记进会话状态；失败转 fullscreen_failed 交调用方。"""
@@ -5610,9 +5643,13 @@ class PlaybackWorker:
         try:
             next_snapshot_at = time.monotonic() + 5.0
             while self.running:
-                timeout = max(0.0, next_snapshot_at - time.monotonic())
+                now = time.monotonic()
+                timeout = max(0.0, next_snapshot_at - now)
                 if self.monitoring and self.next_sample_at is not None:
-                    timeout = min(timeout, max(0.0, self.next_sample_at - time.monotonic()))
+                    timeout = min(timeout, max(0.0, self.next_sample_at - now))
+                overlay_delay = self._seconds_until_overlay_refresh(now)
+                if overlay_delay is not None:
+                    timeout = min(timeout, overlay_delay)
                 try:
                     command = self.commands.get(timeout=timeout)
                 except queue.Empty:
@@ -5626,6 +5663,7 @@ class PlaybackWorker:
                                 self._browser_data()
                             except PlaywrightError as exc:
                                 self.log(f"browser snapshot refresh failed: {exc.__class__.__name__}")
+                    self._refresh_overlay_if_due(time.monotonic())
                     continue
                 if command is None:
                     self.log("stdin closed; shutting down")
