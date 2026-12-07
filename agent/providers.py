@@ -385,8 +385,8 @@ class Provider:
     # 停滞判据的时间窗（秒）：位置读数在这个窗口内一直没变才算停滞。
     # 不能按「采样次数」算：位置读数的刷新粒度因站点而异，Disney+ 在 Chrome 上实测
     # 有数秒空档（门控刷新），按 3 次采样判就会误报，而 `monitor_tick` 的位置就是用它
-    # 做判据，误报会把监控真的停掉（见 AGENTS.md）。默认 15s 对四站一致。
-    stall_window_seconds: float = 15.0
+    # 做判据，误报会把监控真的停掉（见 AGENTS.md）。默认 30s 对四站一致。
+    stall_window_seconds: float = 30.0
     # 位置读数是否单调可信，决定「在推进」怎么判：
     #   True  — Prime/HBO/Netflix：``currentTime`` 就是内容时间且单调，
     #           用「严格递增 + ``readyState>=2``」判在播（原有语义，不变）；
@@ -2304,9 +2304,10 @@ PROVIDERS: dict[str, Provider] = {
         set_playing_quiet=partial(_set_playing_quiet, reader=_disneyplus_read_state,
                                  feature_of=_media_feature_of),
         # 位置是站点内部的内容时间，门控刷新 + 小幅倒退，不能按严格递增判推进
-        stall_window_seconds=15.0,
+        stall_window_seconds=30.0,
         monotonic_position=False,
-        # 实测位置读数刷新空档最长 12s（1s 采样 45 次），15s 才不会被门控刷新误判成停滞
+        # 实测位置读数刷新空档最长 12s（1s 采样 45 次）。窗口取 30s：盖住空档，
+        # 并给手动拖动后进度条属性晚几秒才跟上留余量。
         # 片尾切集：站点自己换集就接管并暂停，否则找「下一集」控件原生点击（见 AGENTS.md）
         episodes=_DISNEYPLUS_EPISODES,
         content_identity=_disneyplus_content_identity,

@@ -3132,12 +3132,16 @@ class PlaybackWorker:
         这里读站点自己的进度条（``aria-valuenow``/``aria-valuemax``）作为内容真值；
         站点进度读不到时整集时长/元素 ``ended`` 一律不参与内容判定（duration/ended 为
         None），位置保留元素读数**仅用于“是否在推进/停滞”的活性检测**（元素 t 是分段内
-        时间，源切换时会回退，由 seek_back 重锚）。
+        时间，源切换时会回退，由 seek_back 重锚）。进度条属性读得到时，内容位置仍用
+        它；元素时钟另记在 ``media_position``，只有它相对上一拍往前走，才否定停滞
+        （属性可以钉在拖动落点上，而画面还在播）。
         """
         provider = self.provider
         feature = provider.feature_state(snapshot)
         identity_of = provider.content_identity
-        position = provider.time_of(snapshot)
+        element_position = provider.time_of(snapshot)
+        position = element_position
+        media_position = None
         duration = provider.duration_of(feature) if feature is not None else None
         site = self._content_progress(page)
         if provider.landing_position is not None:
@@ -3146,6 +3150,10 @@ class PlaybackWorker:
                 maximum = site.get("max_seconds")
                 if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
                     position = round(float(seconds), 2)
+                    # 进度条属性当内容位置；元素时钟单独留下，只用于否定假停滞。
+                    if isinstance(element_position, (int, float)) and not isinstance(
+                            element_position, bool):
+                        media_position = round(float(element_position), 2)
                 if isinstance(maximum, (int, float)) and not isinstance(maximum, bool):
                     duration = float(maximum)
                 self.debug("content_progress", source="site_progress_bar",
@@ -3165,6 +3173,7 @@ class PlaybackWorker:
             identity=identity_of(snapshot) if identity_of is not None else None,
             position=position,
             duration=duration,
+            media_position=media_position,
             paused=feature.get("paused") if feature is not None else None,
             # 站点进度为内容真值时，元素的 ended 是**分段结束**标记（实测
             # 21.76/21.76 的 segment 末尾就会 ended=true），不能当整集片尾。
@@ -3381,6 +3390,9 @@ class PlaybackWorker:
                 self._emit_observation("playback_heartbeat", snapshot, "not_advancing")
             else:
                 self.last_observed_status = "playing"
+                if derivation.evidence.get("media_liveness"):
+                    self.debug("media_liveness",
+                               **derivation.evidence["media_liveness"])
                 self._emit_observation("playback_heartbeat", snapshot, "playing")
             return False
         raise RuntimeError(f"unhandled derivation verdict: {verdict!r}")

@@ -48,6 +48,9 @@ from vod_info import VodInfo, duration_usable
 # 「站点自己切了集」的容差（秒）：Netflix 无缝连播实测在片尾前约 25 秒就切走，
 # 所以「上一拍位置已接近片尾」要留余地，否则用户中途换片会被误判成切集。
 EPISODE_END_WINDOW_SECONDS = 30.0
+# 元素时钟比上一拍至少多走这么多，才算「还在播」。低于它的抖动不能推翻停滞。
+# 与 worker 停滞复核的 0.5 秒同量级：5 秒采样下 1 倍播放大约走 5 秒，0.5 秒只排除噪声。
+MEDIA_LIVENESS_SECONDS = 0.5
 # 「换了一条内容、且新内容从片头起播」的位置门槛（秒）。
 EPISODE_START_WINDOW_SECONDS = 60.0
 # 时长变化超过这个量（秒）才算「换了内容」：播放器元数据会小幅收敛（旧值 1s 误报），
@@ -134,7 +137,7 @@ class TransitionCaps:
     progress_min_seconds: float = 2.0
     """非单调站点判定推进所需的最小前进量（秒），基准是 best_position。"""
 
-    stall_window_seconds: float = 15.0
+    stall_window_seconds: float = 30.0
     """停滞判定时间窗（秒）：last_advance_at 距 now 超过它且无推进 → stalled_window。"""
 
     promo_max_duration_seconds: float | None = None
@@ -197,6 +200,13 @@ class TickObservation:
 
     feature_present: bool = True
     """feature_state 是否非 None（正片播放器 DOM 是否在）。"""
+
+    media_position: float | None = None
+    """元素时钟（秒）。仅当内容位置被站点进度条替换时填写，供活性否决。
+
+    进度条的 ``aria-valuenow`` 可以钉在拖动落点上，而 ``<video>.currentTime``
+    仍按 1 倍前进。这个字段不参与片尾、回退或恢复点，只用来判断「是不是还在播」。
+    """
 
     now: float = 0.0
     """本拍 monotonic 时钟值——调用方传入，本层绝不自己读钟。"""
@@ -453,11 +463,26 @@ def derive(record: PlaybackRecord, obs: TickObservation,
     return Derivation(VERDICT_CONTENT_REPLACED_MID, rec, evidence)
 
 
+def _media_clock_advanced(record: PlaybackRecord, obs: TickObservation) -> bool:
+    """元素时钟相对上一拍是否真的往前走。
+
+    用入参 ``record`` 的旧值，不用本拍副本：副本在进入推导时已经写下新读数。
+    倒退（MSE 换源后从二十多秒重计）不是在播证据，不刷新停滞窗口。
+    """
+    previous = record.media_position
+    current = obs.media_position
+    if previous is None or current is None or obs.paused:
+        return False
+    return current >= previous + MEDIA_LIVENESS_SECONDS
+
+
 def _derive_unchanged_content(record: PlaybackRecord, obs: TickObservation,
                               caps: TransitionCaps) -> Derivation:
     """步骤 5：内容没变——播放器状态与位置推导（收编 monitor_tick 后半段）。"""
     evidence: dict[str, Any] = {}
     rec = replace(record)
+    if obs.media_position is not None:
+        rec.media_position = obs.media_position
     if not obs.paused:
         # 离开暂停：暂停时钟归零（下一段暂停重新计时）。不能拿 last_advance_at 兼任——
         # 它在暂停期间每拍都被刷新（暂停是合法状态，不计停滞），差值恒为 0。
@@ -563,6 +588,16 @@ def _derive_unchanged_content(record: PlaybackRecord, obs: TickObservation,
             "since_advance": now - rec.last_advance_at,
             "stall_window_seconds": caps.stall_window_seconds,
             "stall_samples": rec.stall_samples}
+    if _media_clock_advanced(record, obs):
+        # 内容位置仍是进度条属性。元素时钟连续往前走只说明还在播，把停滞窗口
+        # 重新锚到这一拍，避免属性钉死时把正常播放报成 playback_stalled。
+        evidence["media_liveness"] = {
+            "media_position": obs.media_position,
+            "previous": record.media_position,
+        }
+        rec.last_advance_at = now
+        rec.stall_samples = 0
+        verdict = VERDICT_SAME_PLAYING
     if position is not None and (rec.best_position is None or position > rec.best_position):
         rec.best_position = position
 
@@ -575,6 +610,7 @@ def _derive_unchanged_content(record: PlaybackRecord, obs: TickObservation,
 
 __all__ = [
     "EPISODE_END_WINDOW_SECONDS", "EPISODE_START_WINDOW_SECONDS",
+    "MEDIA_LIVENESS_SECONDS",
     "DURATION_DRIFT_SECONDS", "EPISODE_DURATION_MAX_RATIO",
     "POSITION_REWIND_SECONDS", "VERDICTS",
     "PlaybackRecord", "TransitionCaps", "TickObservation", "Derivation",

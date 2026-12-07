@@ -93,6 +93,14 @@ class PlaybackRecord:
     （结论消耗时清零）；换内容证据消失（same_paused 且无变化）时清零。
     """
 
+    media_position: float | None = None
+    """上一拍元素时钟（秒）。只给「进度条属性钉住、元素时钟仍在走」的活性否决用。
+
+    不是内容位置：Disney+ 的 ``currentTime`` 是当前 MSE 分段自己的钟，跳转后会从
+    二十多秒重计，不能拿来判断片尾或恢复点。``None`` = 本拍没有单独的元素时钟
+    （进度条没盖住内容位置，或该站不读进度条）。换内容时清掉。
+    """
+
     paused_since: float | None = None
     """本次暂停首次被观测到的 monotonic 时钟值（与 last_advance_at 同一轴）。
 
@@ -121,4 +129,5 @@ class PlaybackRecord:
         self.last_advance_at = None
         self.stall_samples = 0
         self.paused_head_samples = 0
+        self.media_position = None
         self.paused_since = None
