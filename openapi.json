@@ -540,19 +540,24 @@
                         "reason": null,
                         "rules": [
                           {
+                            "selector": "main-app-controls-overlay",
+                            "matched": 1,
+                            "roots": [0]
+                          },
+                          {
                             "selector": ".controls-footer",
                             "matched": 1,
                             "roots": [11]
                           },
                           {
-                            "selector": "[data-qa=\"title-bug.container\"]",
+                            "selector": "title-bug",
                             "matched": 1,
-                            "roots": [23]
+                            "roots": [11]
                           },
                           {
                             "selector": "[data-qa=\"toggle-mini-player.button-container\"]",
                             "matched": 1,
-                            "roots": [24]
+                            "roots": [11]
                           }
                         ]
                       },

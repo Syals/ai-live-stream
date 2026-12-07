@@ -729,30 +729,29 @@ NETFLIX_OVERLAY_HIDE_CSS = (
 )
 
 
-# Disney+ 控件浮层视觉抑制（实机取证 2026-11-26/27，`La emperatriz divorciada` T1:E3/E4，
-# 证据 `shots/disneyplus-overlay-suppress.json`，完整记录
-# `docs/DISNEYPLUS_OVERLAY_SUPPRESSION.md`）。
-# 与 Netflix 的两处结构性差异：
-#   1. **控件在 open shadow root 里**（实测 main frame 内 86 个 root）。写进 document.head 的
-#      样式与 document.querySelectorAll 都不穿透 shadow 边界 → 必须写进「命中的那个 root」；
-#   2. **标题栏既是浮层也是判据来源**：`[data-qa=title-bug.subtitle]` 是季集坐标唯一来源，
-#      而 `disneyplus_vod.TITLE_BUG_JS` 把「祖先链 opacity:0」判成不可用 → 标题栏不能透明，
-#      只能「涂白」（color/fill/background 置透明，保 computed opacity 与 DOM 文本）。
-# 反过来，控件条必须用 opacity:0：`.controls-footer` 子树里嵌套 shadow host 21 个（同 root 只有
-# 10 个），进度条填充由 root 29 内部的规则绘制，`*` 选择器改不到 → 涂白挡不住条子。
-# 实测否决项：`.controls-container` / `main-app-controls-overlay` 整层 opacity:0 会让
-# `read_vod` 退回 source=url、season/episode=null（next_episode_ready 的 T/E 静默丢失）。
-# 标题栏还有一个时机问题：控件收回时 ``title-bug`` 整条离开 DOM（见 disneyplus_vod），
-# 样式节点跟着那个 shadow root 一起没了；``.controls-footer`` 留在 DOM 里，所以进度条
-# 一次注入就一直看不见，标题栏下次被唤出又是裸的。监控采样 5s 一次，控件可见窗口大约
-# 3s，只在 tick 里补写会整段错过。``DISNEYPLUS_OVERLAY_REFRESH_SECONDS`` 在监控循环里
-# 重放同一段 CSS（仍是涂白 / opacity，没有行为脚本）。
+# Disney+ 控件浮层视觉抑制。与 Netflix 不同：蒙版、进度条、顶部栏、小窗按钮是分开的
+# 节点，必须各写一条 ``opacity:0``。写进 document.head 的样式不穿透 shadow，所以每条
+# 规则用「能 querySelector 到的元素」定位，样式写进命中的那棵树。
+# 2026-12-07 实机（《¿Quieres casarte conmigo?》T1:E3，用户目视确认）：
+#   - 灰色蒙版是 ``main-app-controls-overlay::before/::after`` 的上下渐变。只把这两道
+#     伪元素 ``opacity:0``。禁止把宿主本身 ``opacity:0``（那会把整层控件一起合成掉）。
+#   - 进度条是 ``.controls-footer``（在 overlay 的 shadow 里）。
+#   - 顶部栏是 ``<title-bug>`` 这个元素。涂白只会抹掉文字，返回按钮的边框还留着灰块；
+#     ``opacity:0`` 打在宿主上，文字和灰块一起不合成。样式写在它的父 shadow，不写进
+#     title-bug 自己的 shadow。
+#   - 右上角是 ``[data-qa=toggle-mini-player.button-container]``。
+# 控件收回时 ``title-bug`` 会离开 DOM，样式若写在它自己的 shadow 上会一起被拆掉。
+# 父 shadow 与 ``.controls-footer`` 留着，但标题栏要等它重新挂上才匹配得到，所以监控
+# 期间按 ``DISNEYPLUS_OVERLAY_REFRESH_SECONDS`` 重放。重放仍是 opacity，没有行为脚本。
+# 代价：``title-bug`` 祖先链 ``opacity:0`` 时，``disneyplus_vod`` 的 blocker 会把季集号
+# 判成读不到。这是用户看过灰块之后选定的隐藏方式。
 DISNEYPLUS_OVERLAY_REFRESH_SECONDS = 0.5
 DISNEYPLUS_OVERLAY_STYLE_ID = "pv-controls-transparent-disneyplus"
 DISNEYPLUS_OVERLAY_RULES: tuple[tuple[str, str], ...] = (
-    # (选择器, 机制)；机制 = "opacity" | "paint"
+    # (定位元素, 机制)。mask = 只藏该元素的 ::before/::after，不动元素自己的 opacity。
+    ("main-app-controls-overlay", "mask"),
     (".controls-footer", "opacity"),
-    ('[data-qa="title-bug.container"]', "paint"),
+    ("title-bug", "opacity"),
     ('[data-qa="toggle-mini-player.button-container"]', "opacity"),
 )
 # 涂白声明。`-webkit-text-fill-color` 是 Disney+ 设置文字颜色主用的属性；
@@ -763,6 +762,7 @@ OVERLAY_PAINT_DECL = (
     " -webkit-text-fill-color: transparent !important;"
     " text-shadow: none !important;"
     " background: transparent !important;"
+    " background-color: transparent !important;"
     " background-image: none !important;"
     " border-color: transparent !important;"
     " box-shadow: none !important;"
@@ -775,12 +775,17 @@ OVERLAY_PAINT_DECL = (
 def overlay_rule_css(selector: str, mode: str) -> str:
     """生成单条抑制规则（纯函数，离线单测用）。
 
-    ``opacity``：跨 shadow 边界对整棵子树做合成，能连嵌套 root 里的背景/图标一起挡住；
-    ``paint``：保留 computed opacity 与 DOM 文本（坐标判据不受影响），但只能覆盖
-    注入所用 root 内的元素（``*`` 不穿透，可继承属性会继承下去）。
+    ``opacity``：把定位到的元素合成掉，嵌套 shadow 里的背景/边框一起不可见。
+    ``mask``：只藏定位元素自己的 ``::before`` / ``::after``（灰色渐变蒙版），
+    不改元素的 opacity。
+    ``paint``：只改颜色和背景，保留 computed opacity。Disney+ 顶部栏已不用它——
+    涂白会把边框留成灰块。
     """
     if mode == "opacity":
         return f"{selector} {{ opacity: 0 !important; }}"
+    if mode == "mask":
+        return (f"{selector}::before, {selector}::after "
+                "{ opacity: 0 !important; }")
     if mode != "paint":
         raise ValueError(f"unknown overlay mode: {mode}")
     return (f"{selector}, {selector} *, {selector} *::before, {selector} *::after"
@@ -2334,9 +2339,8 @@ PROVIDERS: dict[str, Provider] = {
         # （一次 reveal，事件里的位置/时长需要真值）。
         landing_position=disneyplus_site_position,
         content_progress=partial(disneyplus_site_position, attempts=1, reveal=False),
-        # 控件浮层视觉抑制（实机取证 2026-11-26/27）：必须按 shadow root 分开注入，
-        # 控件条用 opacity:0、标题栏用涂白（保住 title-bug 坐标判据）。
-        # 见 ``_disneyplus_set_overlay_hidden`` 与 docs/DISNEYPLUS_OVERLAY_SUPPRESSION.md。
+        # 控件浮层：蒙版 / 进度条 / title-bug / 小窗按钮各一条 opacity:0，
+        # 按命中的 shadow root 写入。见 ``_disneyplus_set_overlay_hidden``。
         # 标题栏随控件卸载，监控期间按 DISNEYPLUS_OVERLAY_REFRESH_SECONDS 重放。
         set_overlay_hidden=_disneyplus_set_overlay_hidden,
         overlay_refresh_seconds=DISNEYPLUS_OVERLAY_REFRESH_SECONDS,

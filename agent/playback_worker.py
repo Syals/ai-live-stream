@@ -2606,10 +2606,11 @@ class PlaybackWorker:
     def _refresh_overlay_if_due(self, now: float) -> None:
         """监控期间把同一段浮层 CSS 再写进当前的 shadow root。
 
-        Disney+ 标题栏（``title-bug.container``）随控件从 DOM 卸下，涂白写在当时的
-        shadow root 上，root 一换样式就没了。进度条的 ``.controls-footer`` 一直留在
-        DOM 里，所以一次注入就够。采样间隔 5 秒，长于控件大约 3 秒的可见窗口，
-        只在 tick 里补写会整段错过标题栏。这里按 ``overlay_refresh_seconds`` 重放。
+        Disney+ 的 ``title-bug`` 随控件从 DOM 卸下。隐藏样式写在它的父 shadow 上，
+        父节点还在，但选择器要等 ``title-bug`` 重新挂上才匹配得到。进度条的
+        ``.controls-footer`` 一直留在 DOM 里。采样间隔 5 秒，长于控件大约 3 秒的
+        可见窗口，只在 tick 里补写会整段错过标题栏。这里按
+        ``overlay_refresh_seconds`` 重放。
         """
         if self._seconds_until_overlay_refresh(now) != 0.0:
             return
