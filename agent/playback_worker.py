@@ -237,7 +237,13 @@ CLOSE_PLAYER_DOM_JS = r"""() => {
 STALL_CONFIRM_PROGRESS_SECONDS = 0.5
 # 片尾候选的确认次数上限（每拍一次）：播放器消失后逐拍重读剧集页，确认是预期下一集就
 # 按片尾收口；连续这么多拍都确认不了才退回原有停滞升级（不猜、不无限等）。
+# 「片尾窗口内 hero 仍停在刚播完的这一集、清单里却有下一集」不吃这个额度，见
+# END_CANDIDATE_SELF_ADVANCE_SECONDS。
 END_CANDIDATE_MAX_ATTEMPTS = 3
+# 站点没把 hero 翻到下一集时的等待（墙钟秒）。满了仍是同一结论，就按片尾收口，
+# 由既有切集链路自己打开下一集入口。2026-12-06 T4 E40：3 次 hero_mismatch 后被
+# 误升 playback_stalled，宿主按塌缩位置把本集重录了一遍。
+END_CANDIDATE_SELF_ADVANCE_SECONDS = 60.0
 # 读落点前的固定等待：给异步 seek 落地/页面重载留余量。
 # 旧值 5 秒是为「播放态拖动 + 之后才暂停」的漂移留的余量；现在暂停在 seek 之前，
 # 位置本来就冻结，只要够读，不需要再等站点把推进停下来。
@@ -3358,6 +3364,10 @@ class PlaybackWorker:
             reason = ("feature_player_missing" if verdict == VERDICT_PLAYER_MISSING
                       else "feature_player_invisible")
             if self._end_candidate_tick(snapshot, reason=reason):
+                # 候选已经按片尾收口（monitoring 已停）：不要再补一条
+                # feature_player_missing 心跳，否则会盖住 playback_ended。
+                if not self.monitoring:
+                    return True
                 # 候选探针继续：不采纳记录（候选期不计停滞，SiteAutoAdvanceTest 钉死）
                 self._emit_observation("playback_heartbeat", snapshot,
                                        "feature_player_missing")
@@ -4727,10 +4737,13 @@ class PlaybackWorker:
         ``playback_ended`` 永远发不出去。
 
         所以这一拍不再直接计停滞，而是问站点自己的内库：「现在在播的是不是预期的
-        下一集」（``confirm_swap``，只读）。三态：
+        下一集」（``confirm_swap``，只读）。
 
         - 确认 → 按片尾收口（发 ``playback_ended``）；
-        - 确认不了且额度未尽 → 留在候选，下拍再试（不计停滞）；
+        - 本季没有下一集且在片尾窗口内 → 同样按片尾收口；
+        - 片尾窗口内 hero 仍停在刚播完的这一集、清单里有下一集 → 等到
+          ``END_CANDIDATE_SELF_ADVANCE_SECONDS`` 再按片尾收口（自己切，不吃 3 次额度）；
+        - 其余确认不了且额度未尽 → 留在候选，下拍再试（不计停滞）；
         - 额度用尽 → 清候选、返回 False，由调用方按原逻辑计拍并升级（不猜）。
 
         纯内部状态：不发新事件，心跳 status 仍用旧值；转换记录进调试日志（``force=True``，
@@ -4746,6 +4759,7 @@ class PlaybackWorker:
             candidate = {
                 "reason": reason,
                 "entered_at": utc_now(),
+                "entered_monotonic": time.monotonic(),
                 "attempts": 0,
                 "last_position": self.last_position,
                 "last_duration": self.last_duration,
@@ -4808,7 +4822,22 @@ class PlaybackWorker:
                 self._begin_aws_episode_recovery(confirmed=True)
             self._finish_episode(snapshot)
             return True
-        if candidate["attempts"] >= END_CANDIDATE_MAX_ATTEMPTS:
+        waited = self._end_candidate_self_advance_wait(verdict)
+        if waited is not None and waited >= END_CANDIDATE_SELF_ADVANCE_SECONDS:
+            # 站点没连播，但清单里的下一集是明确的：自己切，不再升成停滞。
+            # stale_content_error 那条路仍由调用方按 advance=False 收口，不在这里导航。
+            self._end_candidate_finish(
+                "ending_candidate_self_advance",
+                {"attempts": candidate["attempts"],
+                 "waited_seconds": round(waited, 3),
+                 "confirm_reason": verdict.get("reason"),
+                 "recorded": verdict.get("recorded"),
+                 "expected": verdict.get("expected"),
+                 "current": verdict.get("current")})
+            self._finish_episode(snapshot)
+            return True
+        if (waited is None
+                and candidate["attempts"] >= END_CANDIDATE_MAX_ATTEMPTS):
             self.end_candidate_exhausted = True
             self._end_candidate_finish(
                 "ending_candidate_unconfirmed",
@@ -4823,6 +4852,56 @@ class PlaybackWorker:
                    attempts=candidate["attempts"],
                    confirm_reason=verdict.get("reason"))
         return True
+
+    def _end_candidate_in_end_window(self) -> bool:
+        """候选记下的最后一条健康拍是否落在片尾窗口内。"""
+        candidate = self.end_candidate or {}
+        position = candidate.get("last_position")
+        duration = candidate.get("last_duration")
+        for value in (position, duration):
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return False
+        return duration > 0 and position >= duration - EPISODE_END_WINDOW_SECONDS
+
+    @staticmethod
+    def _episode_coordinate(payload: Any) -> tuple[int, int] | None:
+        """确认结论里的季/集。缺字段或类型不对就当未知，不猜。"""
+        if not isinstance(payload, dict):
+            return None
+        season = payload.get("season")
+        episode = payload.get("episode")
+        if (isinstance(season, bool) or isinstance(episode, bool)
+                or not isinstance(season, int) or not isinstance(episode, int)):
+            return None
+        return season, episode
+
+    def _end_candidate_site_stayed(self, verdict: dict[str, Any]) -> bool:
+        """片尾窗口内，hero 仍停在刚播完的这一集，且清单给出了不同的下一集。
+
+        2026-12-06 T4 E40：播放器在 ``1434.91/1436`` 后收成 ``0x0``，
+        ``confirm_swap`` 三次都是 ``hero_mismatch``（期望 E41，hero 仍是 E40）。
+        这是站点没连播，不是跳到了别的集。hero 指向其他集、或离片尾还远，都不算。
+        """
+        if verdict.get("reason") != "hero_mismatch":
+            return False
+        if (self.end_candidate or {}).get("reason") == "stale_content_error_at_end":
+            return False
+        if not self._end_candidate_in_end_window():
+            return False
+        recorded = self._episode_coordinate(verdict.get("recorded"))
+        current = self._episode_coordinate(verdict.get("current"))
+        expected = self._episode_coordinate(verdict.get("expected"))
+        return (recorded is not None and current == recorded
+                and expected is not None and expected != recorded)
+
+    def _end_candidate_self_advance_wait(self, verdict: dict[str, Any]) -> float | None:
+        """该自己切下一集时返回已经等了多少秒；其他现场返回 None（继续吃 3 次额度）。"""
+        if not self._end_candidate_site_stayed(verdict):
+            return None
+        entered = (self.end_candidate or {}).get("entered_monotonic")
+        if not isinstance(entered, (int, float)) or isinstance(entered, bool):
+            return None
+        return max(0.0, time.monotonic() - entered)
 
     def _end_candidate_settles_episode(self, verdict: dict[str, Any]) -> bool:
         """候选确认不到、但本集确实已播完（本季没有下一集）时收口成片尾。
@@ -4845,13 +4924,7 @@ class PlaybackWorker:
         """
         if verdict.get("reason") != "next_not_listed":
             return False
-        candidate = self.end_candidate or {}
-        position = candidate.get("last_position")
-        duration = candidate.get("last_duration")
-        for value in (position, duration):
-            if not isinstance(value, (int, float)) or isinstance(value, bool):
-                return False
-        return duration > 0 and position >= duration - EPISODE_END_WINDOW_SECONDS
+        return self._end_candidate_in_end_window()
 
     def _end_candidate_finish(self, event: str, evidence: dict[str, Any]) -> None:
         """候选状态收口：先写一条强制日志，再清状态（保证日志与后续事件可对账）。"""
