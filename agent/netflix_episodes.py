@@ -69,6 +69,12 @@ POSTPLAY_MIN_SCORE = 40
 NEXT_EPISODE_TIMEOUT_SECONDS = 60.0
 # 落地后等新一集推进的采样间隔（内部还要走 provider 读数，1 秒足够）
 LANDING_POLL_SECONDS = 1_000
+# 落地后读 VOD 集号的重试预算（Downloads/netflix，Rehén E3 / 81733907，2026-11-30）：
+# seamless 切集后立刻 read_vod 时 player_api/标题都还没有集号 → next_episode_ready
+# 缺 episode → 宿主录成 T1_E0；约 5 秒后的 monitor_started 已能读到 E3。只重试到
+# 读到集号（季号可缺，worker 命名兜底 1）；超时仍发事件，不把「读慢」升级成失败。
+VOD_LANDING_TIMEOUT_SECONDS = 5.0
+VOD_LANDING_POLL_MS = 500
 
 CONTROLS_JS = r"""() => {
   const box = (el) => {
@@ -313,6 +319,40 @@ def wait_for_new_episode(page: Page, controls: Any, *, previous_id: str) -> str:
     )
 
 
+def _vod_reading_summary(vod: Any) -> dict[str, Any]:
+    """单次落地 VOD 读数的有界摘要（进审计，不带整份 evidence 树）。"""
+    return {
+        "readable": bool(getattr(vod, "readable", False)),
+        "source": getattr(vod, "source", None),
+        "season": getattr(vod, "season", None),
+        "episode": getattr(vod, "episode", None),
+        "series_title": getattr(vod, "series_title", None),
+    }
+
+
+def _read_vod_for_landing(page: Page, read_vod: Any) -> tuple[Any, dict[str, Any]]:
+    """落地后读 VOD：缺集号就短重试，预算用尽仍返回最后一次读数。
+
+    退出条件是 ``episode is not None``（不是双轴齐全）：季号可缺（worker 命名兜底
+    1），集号缺了宿主会写成 E0。首读已有集号则零等待。
+    """
+    deadline = time.monotonic() + VOD_LANDING_TIMEOUT_SECONDS
+    readings: list[dict[str, Any]] = []
+    vod = read_vod(page)
+    readings.append(_vod_reading_summary(vod))
+    while vod.episode is None and time.monotonic() < deadline:
+        page.wait_for_timeout(VOD_LANDING_POLL_MS)
+        vod = read_vod(page)
+        readings.append(_vod_reading_summary(vod))
+    return vod, {
+        "attempts": len(readings),
+        "episode_ready": vod.episode is not None,
+        # 只留首尾，避免预算拉满时把每拍都写进常开审计
+        "first": readings[0],
+        "last": readings[-1],
+    }
+
+
 def advance_episode(
     page: Page,
     controls: Any,
@@ -382,15 +422,20 @@ def advance_episode(
     # 季×集树按 currentEpisode 匹配，含剧名/季/集/集标题/该集时长）；读不到时回退
     # video-title 文本（无季号）。延迟导入：netflix_vod 反向依赖本模块的
     # watch_id/page_url，顶层互相 import 会成环。
+    # 集号是宿主录制文件名的硬依赖（缺了写 E0），换集瞬间 API 偶发未就绪 →
+    # 短重试后再放弃（证据见 VOD_LANDING_TIMEOUT_SECONDS）。
     import netflix_vod
 
-    vod = netflix_vod.read_vod(page)
+    vod, vod_evidence = _read_vod_for_landing(page, netflix_vod.read_vod)
     anchor: dict[str, Any] = {"detail_id": landed_id, "entry_url": page_url(page)}
-    if vod.coordinates_known():
+    # 两轴分开填（与 disneyplus 同规矩）：标题文本常只有集号没有季号，集号照样
+    # 进 anchor，否则 next_episode_ready.episode 会丢键、宿主录成 E0。
+    if vod.season is not None:
         anchor["season"] = vod.season
+    if vod.episode is not None:
         anchor["episode"] = vod.episode
     media: dict[str, Any]
-    if vod.readable and (vod.series_title or vod.coordinates_known()):
+    if vod.readable and (vod.series_title or vod.episode is not None or vod.season is not None):
         media = {"content_id": landed_id,
                  "series_title": vod.series_title,
                  "season": vod.season,
@@ -408,4 +453,6 @@ def advance_episode(
         "media": media,
         "mechanism": mechanism,
         "clicked": clicked,
+        "vod": vod.to_payload(),
+        "vod_evidence": vod_evidence,
     }
