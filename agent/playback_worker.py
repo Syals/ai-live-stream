@@ -2258,8 +2258,8 @@ class PlaybackWorker:
         self.recovery_history = [{"at": utc_now(), "result": "started", **action}]
         self.network_failures = []
         self.last_healthy_aws_message = None
-        # 监控期间抑制控件浮层（netflix / disneyplus 提供能力；from_start 的 settle 里已
-        # 提前开过，这里幂等再保证一次，覆盖 resume 模式）。
+        # 监控期间抑制控件浮层（netflix / disneyplus / aws 提供能力；from_start 的
+        # settle 里已提前开过，这里幂等再保证一次，覆盖 resume 模式）。
         overlay = self._set_overlay_hidden(page, True)
         if self._aws_media_identity is not None:
             if self.page is page:

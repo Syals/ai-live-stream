@@ -1887,7 +1887,7 @@
           "overlay": {
             "type": "object",
             "nullable": true,
-            "description": "控件浮层视觉抑制的实际结果（仅 netflix / disneyplus 装配；其他站为 null）。`ok=true` 才表示本次抑制已证明生效；`active` 表示样式是否处于注入态；`reason` 非空即失败（典型值 `overlay_selector_miss:<选择器>`、`overlay_no_rules`、`evaluate_failed:<异常类名>`）；`rules` 是逐条规则的命中数 `[{selector, matched, roots}]`——站点改版导致选择器失效时可直接看出是哪一条。失败不阻断启动，只意味着录制画面会退回「有条子」"
+            "description": "控件浮层视觉抑制的实际结果（netflix / disneyplus / aws 装配；其他站为 null）。`ok=true` 才表示本次抑制已证明生效；`active` 表示样式是否处于注入态；`reason` 非空即失败（典型值 `overlay_selector_miss:<选择器>`、`overlay_no_rules`、`evaluate_failed:<异常类名>`）；`rules` 是逐条规则的命中数 `[{selector, matched, roots}]`——站点改版导致选择器失效时可直接看出是哪一条。失败不阻断启动，只意味着录制画面会退回「有条子」"
           },
           "start_mode": {
             "type": "string",

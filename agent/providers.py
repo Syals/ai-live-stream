@@ -444,9 +444,10 @@ class Provider:
     # 读得到就更新内容值；读不到就退回元素读数做活性检测，start/换集仍用
     # landing_position（一次 reveal）。None = 没有单独的 no-reveal 读取。
     content_progress: Callable[[Any], dict[str, Any]] | None = None
-    # 控件浮层视觉抑制（白名单：netflix / disneyplus）：把站点自己的控件浮层设为透明
-    # 或涂白，无任何 JS 行为注入；其他站为 None = 零动作。两站的机制与选择器分列在
-    # ``_netflix_set_overlay_hidden`` / ``_disneyplus_set_overlay_hidden`` 的常量注释里。
+    # 控件浮层视觉抑制（白名单：netflix / disneyplus / aws）：把站点自己的控件浮层设为透明
+    # 或涂白，无任何 JS 行为注入；其他站为 None = 零动作。机制与选择器分列在
+    # ``_netflix_set_overlay_hidden`` / ``_disneyplus_set_overlay_hidden`` /
+    # ``_aws_set_overlay_hidden`` 的常量注释里。
     set_overlay_hidden: Callable[[Any, bool], dict[str, Any]] | None = None
     # 开窗（人工选剧阶段）就先抑制控件浮层。true = 像 netflix 那样从会话开始就看不见控件；
     # false（默认）= 只从 ``monitor/start`` 的 `from_start` 起抑制，人工选片时控件仍可见
@@ -728,6 +729,19 @@ NETFLIX_OVERLAY_HIDE_CSS = (
     '[data-uia="control-flag"] { opacity: 0 !important; }'
 )
 
+# Prime Video 控件浮层视觉抑制（实机 2026-12-07，Edge，Reacher T4 E8，
+# 证据 ``shots/aws-overlay-reuse.json``，目视确认 ``tools/probe_aws_overlay_reuse.py``）。
+# 播放器控件在 light DOM（整页 shadow root = 0），稳定容器是
+# ``.atvwebplayersdk-player-container``：包住标题、关闭、进度条和走带按钮，
+# **不包含**正片 ``<video>``（含视频的是旁边的 ``atvwebplayersdk-video-surface``）。
+# 所以沿用 Netflix 的 ``document.head`` + ``opacity:0``，不用 Disney 的 shadow 穿入和涂白。
+# 季集坐标来自详情页清单，不读这层标题，透明不会把 T/E 读丢。
+# 进度条几何还在，``controls_visible`` / 拖动仍可用。样式写在 document.head，
+# 容器类名稳定，不需要监控期重放。这一集没有挂上的字幕轨，字幕文字是否在该容器内未证。
+AWS_OVERLAY_STYLE_ID = "pv-controls-transparent-aws"
+AWS_OVERLAY_SELECTOR = ".atvwebplayersdk-player-container"
+AWS_OVERLAY_HIDE_CSS = f"{AWS_OVERLAY_SELECTOR} {{ opacity: 0 !important; }}"
+
 
 # Disney+ 控件浮层视觉抑制。与 Netflix 不同：蒙版、进度条、顶部栏、小窗按钮是分开的
 # 节点，必须各写一条 ``opacity:0``。写进 document.head 的样式不穿透 shadow，所以每条
@@ -916,6 +930,49 @@ def _netflix_set_overlay_hidden(page: Any, hidden: bool) -> dict[str, Any]:
         return result
     result["ok"] = True
     result["active"] = bool(active)
+    return result
+
+
+def _aws_set_overlay_hidden(page: Any, hidden: bool) -> dict[str, Any]:
+    """注入/撤除 Prime Video 播放器控件层的透明样式。
+
+    与 Netflix 同一注入点（``document.head`` 里固定 id 的 ``<style>``），选择器换成
+    实机取到的 ``.atvwebplayersdk-player-container``。重复开启只改写同一节点。
+    开启时按命中元素数判成功：播放器还没挂上时 ``matched=0``，``ok=False`` 且
+    ``reason=overlay_selector_miss:...``，样式仍留在 head 里，同一文档随后挂上的
+    容器会被这条规则盖住。``page.goto`` 会清掉 head，调用方在导航之后要再注入一次
+    （worker 在 ``monitor/start`` 的 seek 前和进监控前各写一次）。
+    """
+    result: dict[str, Any] = {"ok": False, "hidden": hidden, "reason": None}
+    try:
+        payload = page.evaluate(
+            "([css, id, selector, on]) => {"
+            "  const holder = document.head || document.documentElement;"
+            "  let el = document.getElementById(id);"
+            "  if (!on) { if (el) el.remove(); return {active: false, matched: 0}; }"
+            "  if (!el) { el = document.createElement('style'); el.id = id;"
+            "    holder.appendChild(el); }"
+            "  el.textContent = css;"
+            "  let matched = 0;"
+            "  try { matched = document.querySelectorAll(selector).length; }"
+            "  catch (error) { matched = 0; }"
+            "  return {active: true, matched: matched};"
+            "}",
+            [AWS_OVERLAY_HIDE_CSS, AWS_OVERLAY_STYLE_ID, AWS_OVERLAY_SELECTOR, hidden])
+    except PlaywrightError as exc:
+        result["reason"] = f"evaluate_failed:{exc.__class__.__name__}"
+        return result
+    raw = payload if isinstance(payload, dict) else {}
+    matched = int(raw.get("matched") or 0)
+    result["active"] = bool(raw.get("active"))
+    result["rules"] = [{"selector": AWS_OVERLAY_SELECTOR, "matched": matched}]
+    if not hidden:
+        result["ok"] = True
+        return result
+    if matched < 1:
+        result["reason"] = "overlay_selector_miss:" + AWS_OVERLAY_SELECTOR
+        return result
+    result["ok"] = True
     return result
 
 
@@ -2171,6 +2228,9 @@ PROVIDERS: dict[str, Provider] = {
         ensure_playing=partial(_ensure_playing, reader=_prime_read_state, feature_of=feature_state),
         set_playing_quiet=partial(_set_playing_quiet, reader=_prime_read_state,
                                  feature_of=feature_state),
+        # 控件浮层：document.head 里把播放器容器设为透明。详情页选片时不注入
+        # （容器还不在）；monitor/start 在 seek 前和进监控前各写一次。
+        set_overlay_hidden=_aws_set_overlay_hidden,
         # 片尾切集：回季页读清单 → 集入口起播（Prime 的入口形状是 /detail/<id>?autoplay=1）
         episodes=_PRIME_EPISODES,
         # Prime 可能在元素时长结束前数分钟连播，集入口页的 hero 此时仍可能指旧集。
