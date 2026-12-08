@@ -1529,10 +1529,7 @@ class PlaybackWorker:
         self.fullscreen = fullscreen_result
         self.fullscreen_restore_attempts = 0
         self.provider = provider
-        # 开窗就抑制浮层（仅声明了 ``suppress_overlay_from_open`` 的站点，当前是 netflix）：
-        # ``/watch/<id>`` 会自播，播放器出现得比 monitor/start 早得多，晚注入等于让人
-        # 看一整段进度条。disneyplus 人工选片，此位为 false，从 ``from_start`` 起才抑制。
-        # 抑制**不会**阻碍全屏按钮点击（实机已取证：opacity:0 不改变命中测试）。
+        # 仅按站点显式配置在开窗时隐藏；默认让用户在 start 前操作控件。
         if provider.suppress_overlay_from_open:
             self._set_overlay_hidden(page, True)
         if fullscreen and opening_fullscreen is not None:
@@ -5224,11 +5221,11 @@ class PlaybackWorker:
             self.stall_samples = 0
             self._aws_media_identity = None
             # 监控结束：控件浮层恢复可见（浏览器保持打开的人工阶段需要它）
-            self._set_overlay_hidden(self.page, False)
+            overlay = self._set_overlay_hidden(self.page, False)
             if self.state is not WorkerState.ENDED:
                 self.state = WorkerState.BROWSER_OPEN
             self.debug("monitor_stopped", was_monitoring=was_monitoring,
-                       keep_browser_open=keep_browser_open)
+                       keep_browser_open=keep_browser_open, overlay=overlay)
             self.event("monitor_stopped", was_monitoring=was_monitoring, keep_browser_open=keep_browser_open)
             if not keep_browser_open:
                 self._close_browser(reason="stop_monitor_requested_close", emit_event=True)

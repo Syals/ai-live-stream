@@ -449,9 +449,7 @@ class Provider:
     # ``_netflix_set_overlay_hidden`` / ``_disneyplus_set_overlay_hidden`` /
     # ``_aws_set_overlay_hidden`` 的常量注释里。
     set_overlay_hidden: Callable[[Any, bool], dict[str, Any]] | None = None
-    # 开窗（人工选剧阶段）就先抑制控件浮层。true = 像 netflix 那样从会话开始就看不见控件；
-    # false（默认）= 只从 ``monitor/start`` 的 `from_start` 起抑制，人工选片时控件仍可见
-    # （录音窗口已被 from_start / settle / monitor_started / resume 四个点位覆盖）。
+    # 是否在人工选片阶段就隐藏控件。当前各站均从 monitor/start 才开始隐藏。
     suppress_overlay_from_open: bool = False
     # 监控期间重放浮层样式的间隔（秒）。None = 只在上面那些开/关点注入一次。
     # Disney+ 标题栏随控件从 DOM 卸下，shadow root 一起换掉，一次注入盖不住下次唤出。
@@ -2326,8 +2324,7 @@ PROVIDERS: dict[str, Provider] = {
         # 「中断→重试」语义需要一次真实季末样本再决定是否改。
         landed_series_check=True,
         # 控件浮层视觉抑制（样式注入白名单之一，见 ``_netflix_set_overlay_hidden``）。
-        # 开窗就抑制：``/watch/<id>`` 会自播，播放器出现得比 monitor/start 早得多。
-        suppress_overlay_from_open=True,
+        # 人工选片和 monitor/stop 之后保留原生控件，monitor/start 再隐藏。
         set_overlay_hidden=_netflix_set_overlay_hidden,
         # 播放器 DOM 全屏只走元素接口，避免鼠标悬停误触速率控件。
         player_fullscreen=_netflix_player_fullscreen,
