@@ -721,6 +721,8 @@ class PlaybackWorker:
         self.season_url: str | None = None
         self.content_id: str | None = None
         self.network_failures: list[dict[str, Any]] = []
+        # 与列表分开：取消请求会占满 MAX_NETWORK_FAILURES，不能把更早的真失败挤掉后漏报。
+        self._blocking_media_network_failure = False
         # 片尾取证用的请求摘要（见 page_forensics）：只在本拍监控中记录，按时间窗取用
         self.recent_requests = RecentRequests()
         self._network_observer_page: Page | None = None
@@ -1347,7 +1349,7 @@ class PlaybackWorker:
         self._episode_state().reset()
         self.season_url = None
         self.record = PlaybackRecord()
-        self.network_failures = []
+        self._clear_network_failures()
         self._network_observer_page = None
         self._aws_media_identity = None
         self.end_candidate = None
@@ -2253,7 +2255,7 @@ class PlaybackWorker:
         if self._handles_episode_flow():
             self._episode_state().note_started()
         self.recovery_history = [{"at": utc_now(), "result": "started", **action}]
-        self.network_failures = []
+        self._clear_network_failures()
         self.last_healthy_aws_message = None
         # 监控期间抑制控件浮层（netflix / disneyplus / aws 提供能力；from_start 的
         # settle 里已提前开过，这里幂等再保证一次，覆盖 resume 模式）。
@@ -2746,6 +2748,8 @@ class PlaybackWorker:
             "resource_type": resource_type, "status": status, "failure": failure,
             "media_related": media_like,
         }
+        if self._network_failure_blocks_playback(item):
+            self._blocking_media_network_failure = True
         self.network_failures = [*self.network_failures, item][-MAX_NETWORK_FAILURES:]
         self.debug("network_failure", failure=item)
 
@@ -2807,9 +2811,32 @@ class PlaybackWorker:
             },
         })
 
+    @staticmethod
+    def _network_failure_blocks_playback(item: dict[str, Any]) -> bool:
+        """媒体请求失败是否应升级为 ``network_http_error``。
+
+        ``net::ERR_ABORTED`` / ``ERR_CANCELED`` 是客户端取消（ABR 换档、丢掉备用
+        playlist）。Disney+ 正片仍在推进时，一条被取消的 ``.m3u8`` 不能停录。
+        记录仍留在 ``network_failures`` 里。HTTP ≥400 与真正的连接失败照旧立即打断。
+        """
+        if not item.get("media_related"):
+            return False
+        if item.get("source") != "request_failed":
+            return True
+        text = str(item.get("failure") or "").lower()
+        return "err_aborted" not in text and "err_canceled" not in text and "err_cancelled" not in text
+
+    def _clear_network_failures(self) -> None:
+        """丢掉本轮网络失败，并清掉阻断标记。"""
+        self.network_failures = []
+        self._blocking_media_network_failure = False
+
     def _has_media_network_failure(self) -> bool:
-        """判断已记录的网络失败中是否存在媒体相关（媒体分片/清单）项。"""
-        return any(item.get("media_related") for item in self.network_failures)
+        """是否存在应打断播放的媒体网络失败。客户端取消只作证据，不升级。
+
+        标记在写入时置位，不随环形列表被后续取消请求挤掉。
+        """
+        return self._blocking_media_network_failure
 
     @staticmethod
     def recovery_retry_policy() -> dict[str, Any]:
@@ -5308,7 +5335,7 @@ class PlaybackWorker:
         self.stall_samples = 0
         self.last_advance_at = time.monotonic()
         self.recovery_history = []
-        self.network_failures = []
+        self._clear_network_failures()
         self.detail_url = None
         self.target_url = None
         self.fullscreen_restore_attempts = 0

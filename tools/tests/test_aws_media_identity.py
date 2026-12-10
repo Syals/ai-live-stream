@@ -23,6 +23,10 @@ OLD = "https://www.primevideo.com/detail/0Q9970MUCMCEL1ON8QA67SXKJI"
 NEXT = "https://www.primevideo.com/detail/0U4MBXTXNPRHO39B8GP4QDDXDZ"
 OLD_DURATION = 2700.93
 NEW_DURATION = 2707.71
+DISNEY_PLAYLIST = (
+    "https://vod-akc-eu-west-2.media.dssott.com/ps01/disney/13360e4c/r/"
+    "composite_400k_CENC_CTR_FHD_SDR_89d79bdc.m3u8"
+)
 
 
 def url(host, path, asset=None):
@@ -230,6 +234,65 @@ class MonitorTests(unittest.TestCase):
             self._tick(214.69, 1.03)
         self.assertEqual(escalate.call_args.args[0], "network_http_error")
         self.advance.assert_not_called()
+
+    def _fail_request(self, target: str, failure: str, resource_type: str = "xhr") -> None:
+        self.worker._observe_request_failed(SimpleNamespace(
+            url=target, resource_type=resource_type, failure=failure))
+
+    def test_aborted_playlist_is_recorded_but_playback_continues(self):
+        # Disney+ 换档会取消备用 m3u8（net::ERR_ABORTED）。播放器仍在推进时不得停录。
+        self.worker._aws_media_identity = None
+        self._fail_request(DISNEY_PLAYLIST, "net::ERR_ABORTED")
+        recorded = self.worker.network_failures[-1]
+        self.assertTrue(recorded["media_related"])
+        self.assertEqual(recorded["failure"], "net::ERR_ABORTED")
+        with patch.object(self.worker, "_escalate") as escalate:
+            self._tick(30, 1046.86, OLD_DURATION)
+        escalate.assert_not_called()
+        self.assertTrue(self.worker.monitoring)
+        self.assertFalse(self.worker._has_media_network_failure())
+
+    def test_cancelled_spelling_does_not_block(self):
+        self._fail_request(DISNEY_PLAYLIST, "net::ERR_CANCELED")
+        self._fail_request(DISNEY_PLAYLIST, "net::ERR_CANCELLED")
+        self.assertTrue(all(item["media_related"] for item in self.worker.network_failures))
+        self.assertFalse(self.worker._has_media_network_failure())
+
+    def test_connection_reset_on_playlist_still_interrupts(self):
+        self._fail_request(DISNEY_PLAYLIST, "net::ERR_CONNECTION_RESET")
+        with patch.object(self.worker, "_escalate") as escalate:
+            self._tick(30, 1046.86, OLD_DURATION)
+        self.assertEqual(escalate.call_args.args[0], "network_http_error")
+
+    def test_connection_aborted_still_interrupts(self):
+        # net::ERR_CONNECTION_ABORTED 含 aborted，但不是客户端取消，必须仍打断。
+        self._fail_request(DISNEY_PLAYLIST, "net::ERR_CONNECTION_ABORTED")
+        with patch.object(self.worker, "_escalate") as escalate:
+            self._tick(30, 1046.86, OLD_DURATION)
+        self.assertEqual(escalate.call_args.args[0], "network_http_error")
+
+    def test_later_aborts_cannot_hide_a_blocking_failure(self):
+        self._fail_request(DISNEY_PLAYLIST, "net::ERR_CONNECTION_RESET")
+        for _ in range(20):
+            self._fail_request(DISNEY_PLAYLIST, "net::ERR_ABORTED")
+        self.assertFalse(any(
+            item.get("failure") == "net::ERR_CONNECTION_RESET"
+            for item in self.worker.network_failures))
+        with patch.object(self.worker, "_escalate") as escalate:
+            self._tick(30, 1046.86, OLD_DURATION)
+        self.assertEqual(escalate.call_args.args[0], "network_http_error")
+
+    def test_clearing_network_failures_drops_the_blocking_flag(self):
+        self._fail_request(DISNEY_PLAYLIST, "net::ERR_CONNECTION_RESET")
+        self.assertTrue(self.worker._has_media_network_failure())
+        self.worker._clear_network_failures()
+        self.assertFalse(self.worker._has_media_network_failure())
+        self.assertEqual(self.worker.network_failures, [])
+
+    def test_aborted_mp4_segment_is_not_media_related(self):
+        self._fail_request(url("beta", "pts_49719670.mp4"), "net::ERR_ABORTED")
+        self.assertFalse(self.worker.network_failures[-1]["media_related"])
+        self.assertFalse(self.worker._has_media_network_failure())
 
 
 if __name__ == "__main__":
