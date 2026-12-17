@@ -717,11 +717,18 @@ NETFLIX_SCRUBBER_ATTEMPTS = 3
 #   - 仅 ``opacity:0`` —— 几何不消失（find_scrubber_deep / controls_visible 探针照常读到站点的
 #     真实显示/收回状态，撤除时机有依据、无「弹回」竞态），命中测试不消失（实机验证
 #     opacity:0 下 elementFromPoint 仍命中 timeline-knob，原生拖动/点击照常可用）；
-#   - 选择器只点三个名（data-uia 是仓库长期依赖的稳定面）：底部控制栏 + 左上返回 + 右上举报；
+#   - 选择器只点四个名（data-uia 是仓库长期依赖的稳定面）：底部控制栏 + 左上返回 + 右上举报；
 #     字幕容器（text-player/timed-text）与片尾 SeamlessControls 均不在内（实机验证 opacity=1）。
 # 站点逻辑完全不变（照样显示/收回，只是看不见）；撤除就是删掉这个 style 元素。
+#
+# ``watch-video--evidence-overlay-container`` 是暂停闲置约 10 秒后出现的全屏暂停信息层
+# （rgba(0,0,0,0.5) 蒙版 + 剧名/季/集标题/简介/「暫停中」子节点 [data-uia=evidence-overlay]）。
+# 2026-12-17 实机取证（shots/netflix-evidence-overlay*.json）：容器 computed opacity=0 隐藏后
+# DOM 与矩形保留、pointer-events 仍为 auto（命中测试不变），撤除样式即恢复 1；
+# 自然消除只需一次真实鼠标位移或恢复播放，但监控/录制期间无人操作，停留超 10 秒会留在画面里。
 NETFLIX_OVERLAY_STYLE_ID = "pv-controls-transparent"
 NETFLIX_OVERLAY_HIDE_CSS = (
+    '.watch-video--evidence-overlay-container,'
     '[data-uia="controls-standard"],'
     '[data-uia="control-nav-back"],'
     '[data-uia="control-flag"] { opacity: 0 !important; }'
