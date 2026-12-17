@@ -5067,13 +5067,17 @@ class PlaybackWorker:
 
         必须同时满足：站点确认链已识别刚播完的集并给出终态证据（重看按钮
         ``Ver de nuevo`` 等）、最后健康位置/时长在片尾窗口内、且没有媒体错误或
-        网络失败。真实丢播放器（无终态证据或离片尾很远）仍走原停滞升级。
+        会打断播放的媒体网络失败。``network_failures`` 里的非媒体取消
+        （2026-12-17 South of Hell T1 E6：片尾 ``2467.69/2470``、按钮
+        ``Ver de nuevo``、期望 E7，但 24 分钟前一条遥测 ``ERR_ABORTED`` 仍在
+        环里）不否定片尾；那种失败 ``_has_media_network_failure`` 为假。
+        真实丢播放器（无终态证据或离片尾很远）仍走原停滞升级。
         """
         if not verdict.get("episode_complete") or verdict.get("next_started"):
             return False
         if not self._end_candidate_in_end_window():
             return False
-        if self.network_failures or self.provider.player_error(snapshot):
+        if self._has_media_network_failure() or self.provider.player_error(snapshot):
             return False
         return True
 
