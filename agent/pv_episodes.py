@@ -180,6 +180,16 @@ RANGE_CLICK_TIMEOUT_MS = 5_000
 _SEASON_SUFFIX_RE = re.compile(
     r"\s*[-\u2013|]\s*(?:Temporada|Season)\s+\d+\s*$", re.IGNORECASE)
 
+# 片尾详情页的终态主按钮（无集号）：只用于确认「本集已结束」，不参与下一集身份。
+_REPLAY_HERO_RE = re.compile(
+    r"(?:^|[,\s])(?:ver de nuevo|volver a ver|watch again|regarder \u00e0 nouveau|"
+    r"guarda di nuovo|noch einmal ansehen)\s*[.!]?\s*$", re.IGNORECASE)
+
+
+def _is_replay_hero_label(label: str | None) -> bool:
+    """主按钮是否已变成「重看」终态（Ver de nuevo / Watch again 等）。"""
+    return bool(_REPLAY_HERO_RE.search(_norm(label)))
+
 
 def _norm(text: str | None) -> str:
     """页面上取来的文案统一压空白（比对区间标签用）。"""
@@ -296,7 +306,8 @@ def parse_inventory(raw: dict[str, Any] | None) -> dict[str, Any]:
     selected_match = RANGE_SELECTED_RE.search(_norm(raw.get("rangeInputLabel")))
     selected = (int(selected_match.group(1)), int(selected_match.group(2))) \
         if selected_match else None
-    return {"hero": hero, "entries": entries, "titles": titles, "seasons": seasons,
+    return {"hero": hero, "hero_label": _norm(raw.get("heroLabel")) or None,
+            "entries": entries, "titles": titles, "seasons": seasons,
             "ranges": sorted(range_labels), "range_labels": range_labels,
             "range_selected": selected, "range_input_id": raw.get("rangeInputId"),
             "cards": _count(raw.get("cards")), "anchors": _count(raw.get("anchors")),
@@ -885,6 +896,7 @@ def _key_payload(key: tuple[int, int] | None) -> dict[str, int] | None:
 def confirm_swapped_episode(
     page: Page, *, season_url: str | None, detail_url: str | None,
     target_url: str | None, started_label: str | None, allow_range_switch: bool = True,
+    current_entry_url: str | None = None,
 ) -> dict[str, Any]:
     """确认「播放器换了内容」是否为站点连播到期望的下一集。
 
@@ -902,8 +914,9 @@ def confirm_swapped_episode(
        与 ``target_url`` 同为 ``/detail/0MFWS…``；只拿 ``detail_url`` 当基线会把
        合法的连播判成 ``page_left_detail``，``playback_ended`` 永远发不出去。
        所以基线取三个已知 ID 的集合，落在集合内即同一部剧；
-    2. 刚录的集 = 集 ID 反查 → started_label（**禁用 hero 兜底**，此时 hero 已
-       指向新集，实测会因此跳集）；
+    2. 刚录的集 = 正在播的集入口 / 播放页 ID 反查 → started_label（**禁用 hero 兜底**，
+       此时 hero 已可能指向新集或只是「Ver de nuevo」；``detail_url`` 可能是季页且
+       与某一集入口同 ID，只能排在 ``current_entry_url`` / ``target_url`` 之后）；
     3. 期望下一集 = compute_next(刚录的集, 清单)；集号超出当前渲染段时先切段再算；
     4. 现在在播的集 = 清单 hero（「最近观看」指针，新集播过之后指向新集）；
        hero == 期望下一集才确认。
@@ -930,25 +943,35 @@ def confirm_swapped_episode(
                 "expected": None, "current": None}
     inventory, hydration = wait_for_inventory_entries(
         page, read_inventory(page), polls=CONFIRM_INVENTORY_POLLS)
-    if not (inventory["entries"] or inventory["hero"]):
+    hero_label = inventory.get("hero_label")
+    hero_replay = _is_replay_hero_label(hero_label)
+    if not (inventory["entries"] or inventory["hero"] or hero_label):
         return {"confirmed": False, "reason": "inventory_unreadable",
-                "hydration": hydration, "expected": None, "current": None}
-    recorded = identify_episode(inventory, detail_url, target_url,
+                "hydration": hydration, "expected": None, "current": None,
+                "hero_label": hero_label, "hero_replay": False,
+                "episode_complete": False, "next_started": False, "next_available": False}
+    recorded = identify_episode(inventory, current_entry_url, target_url, detail_url,
                                started_label=started_label, hero_fallback=False)
     if recorded is None:
         return {"confirmed": False, "reason": "recorded_identity_unknown",
-                "expected": None, "current": _key_payload(inventory.get("hero"))}
+                "expected": None, "current": _key_payload(inventory.get("hero")),
+                "hero_label": hero_label, "hero_replay": hero_replay,
+                "episode_complete": False, "next_started": False, "next_available": False}
     if allow_range_switch:
         inventory, _range_note = ensure_episode_listed(page, recorded[0], recorded[1] + 1,
                                                        inventory=inventory)
     nxt = compute_next(recorded, inventory["entries"], inventory["seasons"],
                        ranges=inventory["ranges"])
     if nxt is not None and "incomplete" in nxt:
-        # 本季区间里明明有这一集却没读到：清单不完整，不属于「已连播到下一集」。
+        # 本季区间里明明有这一集却没读到：清单不完整，不属于「已连播到下一集」，
+        # 但「本集已结束」由终态页面独立成立，不因下一集清单暂缺而丢失。
         return {"confirmed": False, "reason": "inventory_incomplete",
                 "recorded": _key_payload(recorded),
                 "expected": None, "current": _key_payload(inventory.get("hero")),
-                "range": list(nxt["incomplete"])}
+                "range": list(nxt["incomplete"]),
+                "hero_label": hero_label, "hero_replay": hero_replay,
+                "episode_complete": bool(hero_replay and recorded is not None),
+                "next_started": False, "next_available": False}
     if nxt is None or "entry" not in nxt:
         # 下一季要先跳季页才能确认（season_link）、或页面没提供下一集：
         # 都不属于「已连播到下一集」，交人工。**没注水的清单不算「没提供」**：
@@ -958,7 +981,10 @@ def confirm_swapped_episode(
                 else "next_not_listed",
                 "hydration": hydration,
                 "recorded": _key_payload(recorded),
-                "expected": None, "current": _key_payload(inventory.get("hero"))}
+                "expected": None, "current": _key_payload(inventory.get("hero")),
+                "hero_label": hero_label, "hero_replay": hero_replay,
+                "episode_complete": bool(hero_replay and recorded is not None),
+                "next_started": False, "next_available": False}
     expected_key = (nxt["entry"][0], nxt["entry"][1])
     current = inventory.get("hero")
     confirmed = current is not None and current == expected_key
@@ -966,7 +992,11 @@ def confirm_swapped_episode(
             "reason": "confirmed" if confirmed else "hero_mismatch",
             "recorded": _key_payload(recorded),
             "expected": _key_payload(expected_key),
-            "current": _key_payload(current)}
+            "current": _key_payload(current),
+            "hero_label": hero_label, "hero_replay": hero_replay,
+            "episode_complete": bool(confirmed or (hero_replay and recorded is not None)),
+            "next_started": confirmed,
+            "next_available": bool(expected_key != recorded)}
 
 
 def _launch_entry(
@@ -1156,12 +1186,12 @@ def prepare_next_target(
     if route is None or _range_guard(page, route, None, None, inventory):
         raise CommandError("inventory_unreadable", "The season page changed while reading episodes.",
                            {"reason": "page_changed"})
-    current = identify_episode(inventory, current_entry_url, detail_url, target_url,
+    current = identify_episode(inventory, current_entry_url, target_url, detail_url,
                               started_label=started_label, hero_fallback=False)
     if current is None:
         # 起播锚点不在当前渲染段（长季）：逐段扫描找回集号，再判未知。
         inventory, current = _locate_current_by_entry(
-            page, inventory, current_entry_url, detail_url, target_url,
+            page, inventory, current_entry_url, target_url, detail_url,
             check=lambda: _check_cancelled(controls))
     if current is None:
         raise CommandError(

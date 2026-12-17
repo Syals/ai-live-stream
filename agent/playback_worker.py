@@ -244,6 +244,12 @@ END_CANDIDATE_MAX_ATTEMPTS = 3
 # 由既有切集链路自己打开下一集入口。2026-12-06 T4 E40：3 次 hero_mismatch 后被
 # 误升 playback_stalled，宿主按塌缩位置把本集重录了一遍。
 END_CANDIDATE_SELF_ADVANCE_SECONDS = 60.0
+# 片尾切集的暂时性失败：首次尝试失败后最多再重试 5 轮（间隔 5/10/20/40/60 秒）。
+EPISODE_ADVANCE_RETRY_DELAYS_SECONDS = (5, 10, 20, 40, 60)
+EPISODE_ADVANCE_TRANSIENT_CODES = frozenset({
+    "inventory_incomplete", "inventory_unreadable", "episode_page_timeout",
+    "episode_page_error", "playback_did_not_advance", "pause_not_confirmed",
+})
 # 读落点前的固定等待：给异步 seek 落地/页面重载留余量。
 # 旧值 5 秒是为「播放态拖动 + 之后才暂停」的漂移留的余量；现在暂停在 seek 之前，
 # 位置本来就冻结，只要够读，不需要再等站点把推进停下来。
@@ -710,6 +716,8 @@ class PlaybackWorker:
         # 预期下一集。纯内部状态，没有对外事件；转换记录进调试日志（force=True）。
         self.end_candidate: dict[str, Any] | None = None
         self.end_candidate_exhausted = False
+        # 切集暂时性失败的有界重试计划（非阻塞，由核心循环按 next_at 触发）。
+        self._episode_retry: dict[str, Any] | None = None
         self.element_end_samples = 0
         self.last_observed_status: str | None = None
         # 拉取通道的事件镜像（GET /v1/sessions/{id} 的 data.last_event）
@@ -1354,6 +1362,7 @@ class PlaybackWorker:
         self._aws_media_identity = None
         self.end_candidate = None
         self.end_candidate_exhausted = False
+        self._clear_episode_retry()
         self.element_end_samples = 0
         self.last_observed_status = None
         self.recovery_history = []
@@ -2800,7 +2809,7 @@ class PlaybackWorker:
             "started_at": self.recovery_history[0]["at"] if self.recovery_history else None,
             "last_observation": {
                 "at": recovery_utc_now(), "status": status,
-                "current_time": self.provider.time_of(snapshot),
+                "current_time": self._reportable_position(snapshot),
                 "paused": feature.get("paused") if feature else None,
                 "ready_state": feature.get("ready") if feature else None,
                 "network_state": feature.get("network") if feature else None,
@@ -2849,6 +2858,20 @@ class PlaybackWorker:
             "max_delay_seconds": RECOVERY_RETRY_DELAYS_SECONDS[-1],
         }
 
+    def _reportable_position(self, snapshot: dict[str, Any] | None) -> float | None:
+        """上报用位置：正片收起/缺失时保留最后一条健康位置，不用隐藏元素时钟冒充。
+
+        实测（2026-12-16，South of Hell S1E2）：片尾播放器收成 0x0 后元素时钟变成
+        8.85 秒，而最后一条健康播放位置是 2463.02/2465；恢复目标必须带 2463.02。
+        """
+        feature = self.provider.feature_state(snapshot)
+        current = self.provider.time_of(snapshot)
+        if feature is None or feature.get("size") == "0x0" or current is None:
+            last = self.last_position
+            if last is not None:
+                return last
+        return current
+
     def _escalate(self, classification: str, snapshot: dict[str, Any] | None) -> None:
         """升级为播放中断：停止监控、进入 interrupted_waiting，生成 incident
         （含证据与按 owner 区分的重试策略）持久化后发 playback_interrupted。
@@ -2871,7 +2894,7 @@ class PlaybackWorker:
             "at": recovery_utc_now(), "provider": self.provider.id,
             "viewing_profile": self._viewing_profile(),
             "detail_url": self.detail_url, "playback_url": safe_url(self.page.url) if self.page else None,
-            "position_seconds": self.provider.time_of(snapshot), "classification": classification,
+            "position_seconds": self._reportable_position(snapshot), "classification": classification,
             "recovery_status": "pending", "retry_policy": retry_policy,
             "evidence": {
                 "paused": feature.get("paused") if feature else None,
@@ -3492,7 +3515,7 @@ class PlaybackWorker:
         self.event("playback_paused_long",
                    paused_seconds=round(float(paused_seconds), 1),
                    threshold_seconds=PAUSE_NOTICE_SECONDS,
-                   position_seconds=self.provider.time_of(snapshot),
+                   position_seconds=self._reportable_position(snapshot),
                    paused=None if feature is None else feature.get("paused"))
         return False
 
@@ -4360,6 +4383,7 @@ class PlaybackWorker:
         # 片尾收口：下一集会暂停在起点等待宿主 stop/start，控件浮层恢复可见便于人工核对
         self._set_overlay_hidden(self.page, False)
         self.end_candidate = None
+        self._clear_episode_retry()
         self.element_end_samples = 0
         if self._handles_episode_flow():
             self._episode_state().note_episode_ended()
@@ -4417,27 +4441,128 @@ class PlaybackWorker:
         self._manual_intervention("no_next_episode",
                                   event_name="next_episode_missing", **details)
 
-    def _prepare_next_episode(self) -> None:
-        """片尾那一拍就切集：成功则下一集已就绪并暂停在起点。"""
+    def _clear_episode_retry(self) -> None:
+        self._episode_retry = None
+
+    def _episode_retry_due_at(self) -> float | None:
+        state = getattr(self, "_episode_retry", None)
+        if not isinstance(state, dict):
+            return None
+        next_at = state.get("next_at")
+        return float(next_at) if isinstance(next_at, (int, float)) else None
+
+    def _schedule_episode_retry(self, code: str, details: dict[str, Any],
+                                *, pause_at_start: bool) -> bool:
+        """暂时性切集失败排下一次重试；首次失败后最多 5 轮，间隔 5/10/20/40/60 秒。"""
+        if code not in EPISODE_ADVANCE_TRANSIENT_CODES:
+            return False
+        # AWS 旧的恢复任务自带 3 次/150 秒总预算，不能再叠一层，以免突破既有契约。
+        if getattr(self, "aws_episode_recovery", None) is not None:
+            return False
+        state = getattr(self, "_episode_retry", None)
+        if not isinstance(state, dict):
+            state = {"attempts": 0, "pause_at_start": pause_at_start}
+            self._episode_retry = state
+        attempt = state.get("attempts", 0)
+        if attempt >= len(EPISODE_ADVANCE_RETRY_DELAYS_SECONDS):
+            return False
+        delay = EPISODE_ADVANCE_RETRY_DELAYS_SECONDS[attempt]
+        state["attempts"] = attempt + 1
+        state["last_delay"] = delay
+        state["last_code"] = code
+        state["last_details"] = details
+        state["pause_at_start"] = pause_at_start
+        state["next_at"] = time.monotonic() + delay
+        self._audit_episode_lifecycle(
+            "episode_advance_retry_scheduled", session_id=self.session_id,
+            retry=state["attempts"], delay_seconds=delay, code=code,
+            next_at_in_seconds=delay)
+        return True
+
+    def _emit_episode_advance_failure(self, exc: CommandError) -> None:
+        """切集最终失败（不再重试）时上报一条人工事件；保留既有保留键清洗规则。"""
+        details = dict(exc.details)
+        conflicts = {key: details.pop(key) for key in
+                     ("reason", "provider", "episode", "event_name", "event", "name")
+                     if key in details}
+        if conflicts:
+            if "error_detail_conflicts" in details:
+                conflicts["error_detail_conflicts"] = details.pop("error_detail_conflicts")
+            details["error_detail_conflicts"] = conflicts
+        event_name = ("next_episode_missing" if exc.code == "no_next_episode"
+                      else "manual_intervention_required")
+        self._manual_intervention(exc.code, event_name=event_name, **details)
+
+    def _prepare_next_episode(self, *, stop_side: bool = False) -> None:
+        """片尾那一拍就切集：成功则下一集已就绪并暂停在起点。
+
+        暂时性页面/清单失败按 5/10/20/40/60 秒排重试（由核心循环的定时器触发，
+        不占住宿主 stop 的 HTTP 响应）；stop 再次到达时取消标记会让正在执行的
+        尝试立即让位，下一次 stop/start 仍可继续待办的切集。
+        """
         if not self._handles_episode_flow() or self.page is None or self.page.is_closed():
             return
+        state = getattr(self, "_episode_retry", None)
+        pause_at_start = bool(state.get("pause_at_start", True)) if isinstance(state, dict) else True
+        previous = getattr(self, "_defer_episode_failure", False)
+        self._defer_episode_failure = True
         try:
-            self._advance_episode(self.page, pause_at_start=True)
+            try:
+                self._advance_episode(self.page, pause_at_start=pause_at_start)
+            except CommandError:
+                raise
+            except PlaywrightError as exc:
+                details: dict[str, Any] = {"error": exc.__class__.__name__}
+                if self._schedule_episode_retry("inventory_unreadable", details,
+                                               pause_at_start=pause_at_start):
+                    return
+                self._clear_episode_retry()
+                # 保留页面访问失败的证据；AWS 恢复还需通知等待 next_episode_ready 的宿主。
+                self.debug("episode_advance_failed", code="inventory_unreadable",
+                           error=exc.__class__.__name__)
+                if self.aws_episode_recovery is not None:
+                    details["episode_recovery"] = self.aws_episode_recovery.evidence()
+                    self._manual_intervention("inventory_unreadable", **details)
+                self._episode_state().note_blocked("inventory_unreadable", details)
         except OperationCancelled:
             # 宿主在片尾 stop/close（两者都预先置 cancel_requested）：切集让位，
             # 下一次 monitor/start 的 _take_episode_flow 会补做。
-            self.log("episode advance cancelled by stop_monitor; the next monitor/start will finish it")
+            self.log("stop-side episode advance cancelled; the next monitor/start will finish it"
+                     if stop_side else
+                     "episode advance cancelled by stop_monitor; the next monitor/start will finish it")
         except CommandError as exc:
+            if self._schedule_episode_retry(exc.code, exc.details,
+                                            pause_at_start=pause_at_start):
+                return
+            self._clear_episode_retry()
+            self._emit_episode_advance_failure(exc)
             self._episode_state().note_blocked(exc.code, exc.details)
-        except PlaywrightError as exc:
-            # 保留页面访问失败的证据；AWS 恢复还需通知等待 next_episode_ready 的宿主。
-            self.debug("episode_advance_failed", code="inventory_unreadable",
-                       error=exc.__class__.__name__)
-            details: dict[str, Any] = {"error": exc.__class__.__name__}
-            if self.aws_episode_recovery is not None:
-                details["episode_recovery"] = self.aws_episode_recovery.evidence()
-                self._manual_intervention("inventory_unreadable", **details)
-            self._episode_state().note_blocked("inventory_unreadable", details)
+        else:
+            self._clear_episode_retry()
+        finally:
+            self._defer_episode_failure = previous
+
+    def _service_episode_retry(self, now: float | None = None) -> bool:
+        """核心循环到点触发一次重试；返回是否执行了一次尝试。"""
+        state = getattr(self, "_episode_retry", None)
+        if not isinstance(state, dict):
+            return False
+        current = time.monotonic() if now is None else now
+        next_at = state.get("next_at")
+        if not isinstance(next_at, (int, float)) or current < next_at:
+            return False
+        if self.cancel_requested.is_set():
+            # 新 stop/close 命令刚入队但还没执行：稍后再看，避免空转。
+            state["next_at"] = current + 0.25
+            return False
+        if not self._handles_episode_flow() or self.page is None or self.page.is_closed():
+            self._clear_episode_retry()
+            return False
+        if not self._episode_state().needs_advance():
+            self._clear_episode_retry()
+            return False
+        self._prepare_next_episode()
+        return True
 
     def _take_episode_flow(self, page: Page) -> bool:
         """monitor/start 侧兜底：片尾那次切集被打断时在这里补做。
@@ -4446,6 +4571,7 @@ class PlaybackWorker:
         """
         if not self._handles_episode_flow() or not self._episode_state().needs_advance():
             return False
+        self._clear_episode_retry()
         blocked = self._episode_state().blocked_error()
         if blocked is not None:
             code, details = blocked
@@ -4608,18 +4734,8 @@ class PlaybackWorker:
         except CommandError as exc:
             self._audit_episode_lifecycle("episode_advance_failed", advance_id=advance_id,
                        session_id=self.session_id, code=exc.code, details=exc.details)
-            # Reserved event keys must not turn a site failure into a second exception.
-            details = dict(exc.details)
-            conflicts = {key: details.pop(key) for key in
-                         ("reason", "provider", "episode", "event_name", "event", "name")
-                         if key in details}
-            if conflicts:
-                if "error_detail_conflicts" in details:
-                    conflicts["error_detail_conflicts"] = details.pop("error_detail_conflicts")
-                details["error_detail_conflicts"] = conflicts
-            event_name = ("next_episode_missing" if exc.code == "no_next_episode"
-                          else "manual_intervention_required")
-            self._manual_intervention(exc.code, event_name=event_name, **details)
+            if not getattr(self, "_defer_episode_failure", False):
+                self._emit_episode_advance_failure(exc)
             raise
         except Exception as exc:  # noqa: BLE001 - record the boundary and propagate the original error.
             self._audit_episode_lifecycle("episode_advance_aborted", advance_id=advance_id,
@@ -4843,7 +4959,9 @@ class PlaybackWorker:
             options = {"allow_range_switch": False} if reason == "stale_content_error_at_end" else {}
             verdict = confirm(page, season_url=self.season_url,
                               detail_url=self.detail_url, target_url=self.target_url,
-                              started_label=self.started_episode_label, **options)
+                              started_label=self.started_episode_label,
+                              current_entry_url=getattr(self, "started_episode_entry_url", None),
+                              **options)
         except PlaywrightError as exc:
             verdict = {"confirmed": False, "reason": "inventory_unreadable",
                        "error": exc.__class__.__name__}
@@ -4853,8 +4971,13 @@ class PlaybackWorker:
             "candidate", snapshot,
             attempts=candidate["attempts"],
             confirm_reason=verdict.get("reason"),
+            recorded=verdict.get("recorded"),
             expected=verdict.get("expected"),
             current=verdict.get("current"),
+            hero_label=verdict.get("hero_label"),
+            episode_complete=verdict.get("episode_complete"),
+            next_started=verdict.get("next_started"),
+            next_available=verdict.get("next_available"),
             last_position=candidate.get("last_position"),
             last_duration=candidate.get("last_duration"))
         if verdict.get("confirmed"):
@@ -4865,6 +4988,23 @@ class PlaybackWorker:
                  "recorded": verdict.get("recorded"),
                  "expected": verdict.get("expected"),
                  "current": verdict.get("current")})
+            if reason == "stale_content_error_at_end":
+                self._begin_aws_episode_recovery(confirmed=True)
+            self._finish_episode(snapshot)
+            return True
+        if self._end_candidate_episode_complete(verdict, snapshot):
+            # 本集已结束（播放器收起 + 终态重看按钮 + 最后健康位置在片尾窗口内），
+            # 但站点没有自动开始下一集：独立收口并主动进入下一集准备。
+            self._end_candidate_finish(
+                "ending_candidate_episode_ended",
+                {"attempts": candidate["attempts"],
+                 "confirm_reason": verdict.get("reason"),
+                 "recorded": verdict.get("recorded"),
+                 "expected": verdict.get("expected"),
+                 "current": verdict.get("current"),
+                 "hero_label": verdict.get("hero_label"),
+                 "next_started": bool(verdict.get("next_started")),
+                 "next_available": bool(verdict.get("next_available"))})
             if reason == "stale_content_error_at_end":
                 self._begin_aws_episode_recovery(confirmed=True)
             self._finish_episode(snapshot)
@@ -4920,6 +5060,22 @@ class PlaybackWorker:
             if not isinstance(value, (int, float)) or isinstance(value, bool):
                 return False
         return duration > 0 and position >= duration - EPISODE_END_WINDOW_SECONDS
+
+    def _end_candidate_episode_complete(self, verdict: dict[str, Any],
+                                        snapshot: dict[str, Any] | None) -> bool:
+        """终态页面独立证明本集已播完（不依赖下一集是否已自动开始）。
+
+        必须同时满足：站点确认链已识别刚播完的集并给出终态证据（重看按钮
+        ``Ver de nuevo`` 等）、最后健康位置/时长在片尾窗口内、且没有媒体错误或
+        网络失败。真实丢播放器（无终态证据或离片尾很远）仍走原停滞升级。
+        """
+        if not verdict.get("episode_complete") or verdict.get("next_started"):
+            return False
+        if not self._end_candidate_in_end_window():
+            return False
+        if self.network_failures or self.provider.player_error(snapshot):
+            return False
+        return True
 
     @staticmethod
     def _episode_coordinate(payload: Any) -> tuple[int, int] | None:
@@ -5063,7 +5219,8 @@ class PlaybackWorker:
         try:
             verdict = confirm(page, season_url=self.season_url,
                               detail_url=self.detail_url, target_url=self.target_url,
-                              started_label=self.started_episode_label)
+                              started_label=self.started_episode_label,
+                              current_entry_url=getattr(self, "started_episode_entry_url", None))
         except PlaywrightError as exc:
             self._content_change_manual(snapshot, position=position, duration=duration,
                                         confirm={"reason": "inventory_unreadable",
@@ -5243,6 +5400,7 @@ class PlaybackWorker:
                     prepare = self._consume_stop_cancellation(generation)
             if not prepare:
                 self.cancel_requested.set()
+                self._clear_episode_retry()
             self.monitoring = False
             self.next_sample_at = None
             self.stall_samples = 0
@@ -5262,18 +5420,12 @@ class PlaybackWorker:
                 if not task.queued:
                     task.queued = True
                     self.commands.put(task)
+            elif prepare and getattr(self, "_episode_retry", None) is not None:
+                # 暂时性失败已经有重试计划：stop 只负责消费取消标记并立即返回，
+                # 剩余退避由核心循环按 next_at 继续（不占住宿主的 HTTP 超时）。
+                pass
             elif prepare and not self.cancel_requested.is_set():
-                try:
-                    self._advance_episode(page, pause_at_start=True)
-                except OperationCancelled:
-                    self.debug("episode_advance_cancelled", where="stop_monitor")
-                    self.log("stop-side episode advance cancelled; "
-                             "the next monitor/start will finish it")
-                except CommandError as exc:
-                    self._episode_state().note_blocked(exc.code, exc.details)
-                except PlaywrightError as exc:
-                    self._episode_state().note_blocked(
-                        "inventory_unreadable", {"error": exc.__class__.__name__})
+                self._prepare_next_episode(stop_side=True)
             return {**self._browser_data(), "was_monitoring": was_monitoring,
                     "keep_browser_open": keep_browser_open}
 
@@ -5318,6 +5470,7 @@ class PlaybackWorker:
         self._set_overlay_hidden(self.page, False)
         self.state = WorkerState.BROWSER_OPEN
         episodes.reset()
+        self._clear_episode_retry()
         self.aws_episode_recovery = None
         self._aws_media_identity = None
         self.season_url = None
@@ -5675,6 +5828,9 @@ class PlaybackWorker:
                 overlay_delay = self._seconds_until_overlay_refresh(now)
                 if overlay_delay is not None:
                     timeout = min(timeout, overlay_delay)
+                retry_at = self._episode_retry_due_at()
+                if retry_at is not None:
+                    timeout = min(timeout, max(0.0, retry_at - now))
                 try:
                     command = self.commands.get(timeout=timeout)
                 except queue.Empty:
@@ -5689,6 +5845,15 @@ class PlaybackWorker:
                             except PlaywrightError as exc:
                                 self.log(f"browser snapshot refresh failed: {exc.__class__.__name__}")
                     self._refresh_overlay_if_due(time.monotonic())
+                    try:
+                        self._service_episode_retry(now)
+                    except Exception as exc:  # noqa: BLE001 - a retry must not kill the core loop
+                        self.debug("episode_retry_error", force=True,
+                                   error=type(exc).__name__)
+                        self._clear_episode_retry()
+                        details = {"error": type(exc).__name__}
+                        self._episode_state().note_blocked("episode_recovery_failed", details)
+                        self._manual_intervention("episode_recovery_failed", **details)
                     continue
                 if command is None:
                     self.log("stdin closed; shutting down")
