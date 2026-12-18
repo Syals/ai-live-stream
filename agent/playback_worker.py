@@ -1008,8 +1008,10 @@ class PlaybackWorker:
         self.record_event(event, data)
         # 截断点：宿主会因这条事件停录，先把「截断前」的证据整目录归档再上报。
         # 顺序是刻意的——事件自己的那两行（event_emitted / 事件日志）留在归档段里，
-        # 新段第一行是 log_archive（指向刚归档的目录），而回调投递审计落在新段。
-        self._archive_logs_for(event)
+        # 新段记录 log_archive；异常投递与宿主审计通过实际目录名追加到原归档。
+        if event in LOG_ARCHIVE_EVENTS:
+            self._archive_logs_for(event)
+            data.update(self._incident_log_fields())
         # 同一份载荷镜像给拉取通道，宿主只轮询时字段名与推送体一致
         self.event_seq = getattr(self, "event_seq", 0) + 1
         self.last_event = {"event": event, "event_seq": self.event_seq,
@@ -1017,6 +1019,14 @@ class PlaybackWorker:
         # 切集可能阻塞整轮监控，不能等监控拍结束才发布事件。
         self._publish_browser_state()
         self.emit({"type": "event", "event": event, "session_id": self.session_id, **data})
+
+    def _incident_log_fields(self) -> dict[str, str | None]:
+        # 同一事故后续事件不会再次归档。仅在本次事故有效时复用实际目录（可能带 -2）。
+        if not self.log_archive_incident:
+            return {}
+        result = self.last_log_archive or {}
+        directory = result.get("directory") if result.get("archived") else None
+        return {"log_archive_dir": Path(directory).name if directory else None}
 
     def _archive_logs_for(self, event: str, *, provider_id: str | None = None,
                           browser: str | None = None,
@@ -1384,6 +1394,7 @@ class PlaybackWorker:
                 {
                     "type": "event",
                     "event": "browser_closed",
+                    **self._incident_log_fields(),
                     "session_id": session_id,
                     "reason": reason,
                 }

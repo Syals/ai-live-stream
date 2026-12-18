@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import stat
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -82,6 +84,51 @@ def append_jsonl(path: Path | None, payload: dict[str, Any], *,
         _rotate(path, len(line.encode("utf-8")), max_bytes, backups)
         with path.open("a", encoding="utf-8") as output:
             output.write(line)
+
+
+def append_callback_record(current: Path, payload: dict[str, Any], record: dict[str, Any]) -> None:
+    """投递可能晚于下一次切段，只认排队时携带的归档名；不重建已移走的归档。"""
+    root = current.parent
+    name = payload.get("log_archive_dir")
+    with _lock:
+        root.mkdir(parents=True, exist_ok=True)
+        if _redirected(root):
+            raise OSError("redirected log root")
+        try:
+            if "log_archive_dir" not in payload:
+                current.mkdir(exist_ok=True)
+                directory = current
+            elif isinstance(name, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9-]{8}_[a-zA-Z0-9_-]+", name):
+                directory = root / name
+            else:
+                raise OSError("archive unavailable")
+            _append_callback_line(directory / "playback-callback.log", record)
+        except OSError:
+            _append_callback_line(root / "playback-callback-fallback.log", {**record, "archive_unavailable": True})
+
+
+def _redirected(path: Path) -> bool:
+    info = path.lstat()
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _append_callback_line(path: Path, record: dict[str, Any]) -> None:
+    # 不创建归档目录；轮转前检查文件，打开后复核句柄，避免经链接追加到其他文件。
+    if _redirected(path.parent):
+        raise OSError("redirected log directory")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        info = None
+    if info and (_redirected(path) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+        raise OSError("unsafe callback log")
+    line = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
+    _rotate(path, len(line), MAX_FILE_BYTES, BACKUP_COUNT)
+    with path.open("ab") as output:
+        opened = os.fstat(output.fileno())
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or _redirected(path) or _redirected(path.parent):
+            raise OSError("unsafe callback handle")
+        output.write(line)
 
 
 def _rotate(path: Path, incoming_bytes: int, max_bytes: int, backups: int) -> None:

@@ -24,10 +24,10 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from playback_audit import append_jsonl
+from playback_audit import append_callback_record, append_jsonl
 from playback_commands import CommandRegistry, valid_request_id
 from playback_recovery import default_debug_log_path, default_faults_log_path, safe_url
-from playback_worker import PlaybackWorker
+from playback_worker import LOG_ARCHIVE_EVENTS, PlaybackWorker
 from recovery_agent import RecoveryAgent
 from recovery_model import ModelClient, ModelConfig, ModelError
 
@@ -40,6 +40,10 @@ MAX_CALLBACK_URL_LENGTH = 2_048
 CALLBACK_TIMEOUT_SECONDS = 5
 CALLBACK_RETRY_DELAYS = (1.0, 3.0)
 CALLBACK_ATTEMPT_AUDIT_EVENTS = ("playback_ended", "monitor_stopped")
+CALLBACK_LOG_EVENTS = (*CALLBACK_ATTEMPT_AUDIT_EVENTS, *LOG_ARCHIVE_EVENTS,
+                       "next_episode_ready", "fullscreen_unrecoverable")
+HOST_OUTCOMES = ("stop", "notice_only", "not_recording", "already_handled", "wrong_session",
+                 "duplicate", "held_recovery", "ignored", "accepted", "recording")
 # 开窗/关窗的预算被命令入口与 request_id 登记两处共用，必须是同一个值。
 OPEN_BROWSER_TIMEOUT_SECONDS = 90.0
 CLOSE_BROWSER_TIMEOUT_SECONDS = 15.0
@@ -163,6 +167,7 @@ class EventCallbackDispatcher:
         if callback_url is not None:
             self._deliveries.put((callback_url, payload))
         else:
+            self._callback_log(payload, outcome="dropped_no_url")
             now = time.monotonic()
             if now - self._last_drop_at >= 5.0:
                 self._last_drop_at = now
@@ -176,10 +181,23 @@ class EventCallbackDispatcher:
         except OSError as exc:
             self._last_audit_error = type(exc).__name__
 
+    def _callback_log(self, payload: dict[str, Any], **fields: Any) -> None:
+        if payload.get("event") not in CALLBACK_LOG_EVENTS:
+            return
+        session = payload.get("session_id")
+        record = {"at": utc_now(), "event_id": payload.get("event_id"),
+                  "session_id": session if isinstance(session, str) else None,
+                  "callback_event": payload["event"], **fields}
+        try:
+            append_callback_record(self._attempt_log_path.parent, payload, record)
+        except OSError as exc:
+            self._attempt_audit_failures += 1
+            self._last_attempt_audit_error = type(exc).__name__
+
     def _audit_attempt(self, payload: dict[str, Any], attempt: int, started_at: str,
                        started: float, *, phase: str, status: int | None = None,
-                       error: Exception | None = None) -> None:
-        """只记交付事实，不记录请求、响应内容、URL 或异常消息。"""
+                       error: Exception | None = None, host_outcome: str | None = None) -> None:
+        """只记交付事实和白名单业务回执，不读取响应体。"""
         elapsed = round(time.monotonic() - started, 6)
         ended_at = utc_now()
         if error is None:
@@ -188,6 +206,11 @@ class EventCallbackDispatcher:
         else:
             result = {"outcome": "timeout" if isinstance(error, TimeoutError) else "exception",
                       "error_type": type(error).__name__}
+        self._callback_log(payload, attempt=attempt, phase=phase, started_at=started_at,
+                           ended_at=ended_at, elapsed_seconds=elapsed, **result,
+                           host_outcome=host_outcome if host_outcome in HOST_OUTCOMES else None)
+        if payload.get("event") not in CALLBACK_ATTEMPT_AUDIT_EVENTS:
+            return
         session_id = payload.get("session_id")
         data = {"event_id": payload.get("event_id"),
                 "session_id": session_id if isinstance(session_id, str) else None,
@@ -239,6 +262,7 @@ class EventCallbackDispatcher:
                 try:
                     self._deliver(callback_url, payload)
                 except Exception as exc:  # noqa: BLE001 - one bad event must not terminate delivery
+                    self._callback_log(payload, outcome="dispatch_error", error_type=type(exc).__name__)
                     self._audit("callback_dispatch_error", callback_url=safe_url(callback_url),
                                 event_id=payload.get("event_id"),
                                 callback_event=payload.get("event"),
@@ -255,7 +279,7 @@ class EventCallbackDispatcher:
         path = parsed.path or "/"
         if parsed.query:
             path = f"{path}?{parsed.query}"
-        audit_attempt = payload.get("event") in CALLBACK_ATTEMPT_AUDIT_EVENTS
+        audit_attempt = payload.get("event") in CALLBACK_LOG_EVENTS
         for attempt in range(len(CALLBACK_RETRY_DELAYS) + 1):
             if audit_attempt:
                 started_at = utc_now()
@@ -285,14 +309,16 @@ class EventCallbackDispatcher:
                         self._audit_attempt(payload, attempt + 1, started_at, started, phase=phase, error=exc)
                     raise
                 if audit_attempt:
-                    self._audit_attempt(payload, attempt + 1, started_at, started, phase=phase, status=status)
+                    self._audit_attempt(payload, attempt + 1, started_at, started, phase=phase, status=status,
+                                        host_outcome=getattr(response, "headers", {}).get("X-Playback-Outcome"))
                 if successful:
                     return
                 raise RuntimeError(f"unexpected HTTP status {status}")
             except (HTTPException, OSError, RuntimeError) as exc:
                 if attempt == len(CALLBACK_RETRY_DELAYS):
-                    # 这两类事件不把异常消息写入旧的最终失败行，避免泄露 URL query 等秘密。
-                    if audit_attempt:
+                    # 拒绝连接时尚未收到响应，保留旧诊断；禁止将错误响应正文写入日志。
+                    if audit_attempt and not (payload.get("event") == "next_episode_ready"
+                                              and isinstance(exc, ConnectionRefusedError)):
                         error = (f"unexpected HTTP status {status}"
                                  if isinstance(status, int) and not 200 <= status < 300
                                  else type(exc).__name__)
