@@ -2425,6 +2425,26 @@ def host_belongs_to(provider: Provider, url: str) -> bool:
     return bool(hostname) and _domain_matches(hostname, provider.host_domains)
 
 
+def browsers_for_mode(provider: Provider, launch_mode: str) -> tuple[str, ...]:
+    """Return supported browsers in default-first order for a supported mode."""
+    if launch_mode not in provider.launch_modes:
+        return ()
+    if launch_mode == "app":
+        return tuple(browser for browser in provider.browsers if browser == "edge")
+    return provider.browsers
+
+
+def provider_capabilities() -> dict[str, Any]:
+    """Static capabilities, independent of the worker command queue."""
+    return {"version": 1, "providers": [
+        {"id": provider.id, "label": provider.label, "modes": [
+            {"id": mode, "browsers": list(browsers_for_mode(provider, mode))}
+            for mode in provider.launch_modes
+        ]}
+        for provider in PROVIDERS.values()
+    ]}
+
+
 def provider_public_fields() -> list[dict[str, Any]]:
     """给 health 用的 provider 清单，调用方可据此决定传哪些参数。"""
     return [

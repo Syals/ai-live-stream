@@ -28,6 +28,7 @@ from playback_audit import append_callback_record, append_jsonl
 from playback_commands import CommandRegistry, valid_request_id
 from playback_recovery import default_debug_log_path, default_faults_log_path, safe_url
 from playback_worker import LOG_ARCHIVE_EVENTS, PlaybackWorker
+from providers import provider_capabilities
 from recovery_agent import RecoveryAgent
 from recovery_model import ModelClient, ModelConfig, ModelError
 
@@ -638,6 +639,11 @@ class PlaybackApiHandler(BaseHTTPRequestHandler):
         """
         parsed = urlsplit(self.path)
         segments = [part for part in PurePosixPath(parsed.path).parts if part != "/"]
+        if segments == ["v1", "capabilities"]:
+            self._send_core_response({"type": "result", "request_id": str(uuid4()),
+                                      "ok": True, "data": provider_capabilities(),
+                                      "protocol": API_PROTOCOL_VERSION})
+            return
         if segments == ["v1", "health"]:
             self._send_core_response(self._core_command("health", {}, timeout_seconds=3))
             return

@@ -107,6 +107,7 @@ from providers import (
     EpisodeControls,
     Provider,
     get_provider,
+    browsers_for_mode,
     host_belongs_to,
     hover_visible_player,
     provider_public_fields,
@@ -1450,6 +1451,7 @@ class PlaybackWorker:
                 {"provider": provider.id, "launch_modes": list(provider.launch_modes)},
             )
         requested_browser = params.get("browser")
+        mode_browsers = browsers_for_mode(provider, launch_mode)
         if launch_mode == "app":
             if requested_browser not in (None, "edge"):
                 raise CommandError(
@@ -1457,19 +1459,16 @@ class PlaybackWorker:
                     "app launch_mode always uses Edge and does not accept another browser.",
                     {"launch_mode": launch_mode, "browser": "edge"},
                 )
-            browser = "edge"
+            browser = mode_browsers[0]
         else:
-            # 默认跟 provider 的首选浏览器走：Disney+ 实测 Edge 上「切片请求成功但画面不播」
-            # （readyState 长期 0/1、内容时间冻结），所以它把 chrome 排在第一位；
-            # aws/hbo/netflix 的首位仍是 edge，行为与改造前完全一致。
-            browser = requested_browser or provider.browsers[0]
+            browser = requested_browser or mode_browsers[0]
             if browser not in BROWSER_CHOICES:
                 raise CommandError(
                     "invalid_browser",
                     "browser must be one of the configured browser choices",
                     {"choices": list(BROWSER_CHOICES)},
                 )
-            if browser not in provider.browsers:
+            if browser not in mode_browsers:
                 raise CommandError(
                     "invalid_browser_for_provider",
                     f"{provider.id} does not support the {browser} browser profile.",

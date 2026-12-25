@@ -20,6 +20,109 @@
     }
   ],
   "paths": {
+  "/v1/capabilities": {
+      "get": {
+        "summary": "查询可用播放平台及各模式浏览器",
+        "description": "静态能力，不进入 worker 命令队列。providers、modes 与 browsers 按默认优先排序，首项为默认值；app 模式仅支持 edge。health 原有字段不变。",
+        "operationId": "getCapabilities",
+        "tags": [
+          "System"
+        ],
+        "responses": {
+          "200": {
+            "description": "能力清单",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/BusinessEnvelope"
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "data"
+                      ],
+                      "properties": {
+                        "data": {
+                          "type": "object",
+                          "required": [
+                            "version",
+                            "providers"
+                          ],
+                          "properties": {
+                            "version": {
+                              "type": "integer",
+                              "enum": [
+                                1
+                              ]
+                            },
+                            "providers": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "id",
+                                  "label",
+                                  "modes"
+                                ],
+                                "properties": {
+                                  "id": {
+                                    "type": "string",
+                                    "enum": [
+                                      "aws",
+                                      "hbo",
+                                      "netflix",
+                                      "disneyplus"
+                                    ]
+                                  },
+                                  "label": {
+                                    "type": "string"
+                                  },
+                                  "modes": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "required": [
+                                        "id",
+                                        "browsers"
+                                      ],
+                                      "properties": {
+                                        "id": {
+                                          "type": "string",
+                                          "enum": [
+                                            "app",
+                                            "web"
+                                          ]
+                                        },
+                                        "browsers": {
+                                          "type": "array",
+                                          "items": {
+                                            "type": "string",
+                                            "enum": [
+                                              "edge",
+                                              "chrome"
+                                            ]
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/sessions": {
       "post": {
         "summary": "打开播放窗口并创建 Session",
